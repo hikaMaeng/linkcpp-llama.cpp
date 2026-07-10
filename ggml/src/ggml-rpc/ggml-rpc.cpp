@@ -5,6 +5,7 @@
 #include "transport.h"
 
 #include <array>
+#include <chrono>
 #include <cinttypes>
 #include <optional>
 #include <string>
@@ -1189,6 +1190,7 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
 }
 
 bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response) {
+    const auto started = std::chrono::steady_clock::now();
     struct ggml_init_params params {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
@@ -1220,6 +1222,12 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
 
     response.resize(request.size, 0);
     ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
+    if (RPC_DEBUG) {
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        LOG_DBG("[rpc_timing] op=get_tensor bytes=%" PRIu64 " elapsed_us=%lld\n",
+                request.size, (long long) elapsed_us);
+    }
     return true;
 }
 
@@ -1321,6 +1329,7 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
 }
 
 bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+    const auto started = std::chrono::steady_clock::now();
     // serialization format:
     // | device (4 bytes) | n_nodes (4 bytes) | nodes (n_nodes * sizeof(uint64_t) | n_tensors (4 bytes) | tensors (n_tensors * sizeof(rpc_tensor)) |
     if (input.size() < 2*sizeof(uint32_t)) {
@@ -1387,10 +1396,17 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
     stored_graphs[device].graph = graph;
+    if (RPC_DEBUG) {
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        LOG_DBG("[rpc_timing] op=graph_compute device=%u n_nodes=%u n_tensors=%u elapsed_us=%lld\n",
+                device, n_nodes, n_tensors, (long long) elapsed_us);
+    }
     return true;
 }
 
 bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+    const auto started = std::chrono::steady_clock::now();
     uint32_t device = request.device;
     if (device >= backends.size()) {
         return false;
@@ -1402,6 +1418,12 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     LOG_DBG("[%s] device: %u\n", __func__, device);
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    if (RPC_DEBUG) {
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        LOG_DBG("[rpc_timing] op=graph_recompute device=%u elapsed_us=%lld\n",
+                device, (long long) elapsed_us);
+    }
     return true;
 }
 
