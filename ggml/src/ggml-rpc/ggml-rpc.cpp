@@ -450,9 +450,10 @@ static enum ggml_status ggml_backend_rpc_buffer_init_tensor(ggml_backend_buffer_
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
 
     // CUDA backend on the server pads everything to 512 due to CUDA limitations.
-    // Due to bandwidth constraints, we only call the server init tensor functions if necessary.
-    // In particular, only quantized tensors need padding
-    if (ggml_is_quantized(tensor->type) && (tensor->ne[0] % 512 != 0) && (tensor->view_src == nullptr)) {
+    // Backends such as OpenCL populate tensor->extra for every non-view tensor and
+    // need init_tensor called for all of them, so always initialize non-view tensors
+    // on the server. (Server persists any resulting extra; see rpc_server::init_tensor.)
+    if (tensor->view_src == nullptr) {
         rpc_msg_init_tensor_req request;
 
         request.tensor = serialize_tensor(tensor);
@@ -861,6 +862,11 @@ private:
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // store the last computed graph for each backend
     std::vector<stored_graph> stored_graphs;
+    // backend-local per-tensor metadata (e.g. OpenCL's device buffer info) that
+    // is populated during init_tensor. The server rebuilds ggml_tensors on every
+    // op, so persist extra keyed by the tensor's data pointer and restore it in
+    // deserialize_tensor, so backends using tensor->extra can be served over RPC.
+    std::unordered_map<uint64_t, void *> tensor_extras;
 };
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
@@ -1035,6 +1041,12 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
     }
     result->flags = tensor->flags;
     result->data = reinterpret_cast<void *>(tensor->data);
+    // Restore backend-local metadata persisted during init_tensor, so backends
+    // that use tensor->extra (e.g. OpenCL) work across RPC ops.
+    auto extra_it = tensor_extras.find(tensor->data);
+    if (extra_it != tensor_extras.end()) {
+        result->extra = extra_it->second;
+    }
     ggml_set_name(result, tensor->name);
     return result;
 }
@@ -1089,6 +1101,12 @@ bool rpc_server::set_tensor(const std::vector<uint8_t> & input) {
         GGML_LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
     }
     ggml_backend_tensor_set(tensor, data, offset, size);
+    // The backend (e.g. OpenCL) may (re)populate tensor->extra during set_tensor,
+    // for example splitting quantized weights into device-side q/scale buffers.
+    // Persist the latest extra so compute/get restore the correct one.
+    if (tensor->extra != nullptr) {
+        tensor_extras[reinterpret_cast<uint64_t>(tensor->data)] = tensor->extra;
+    }
     return true;
 }
 
@@ -1180,10 +1198,10 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
     }
 
     if (tensor->extra != nullptr) {
-        // This pointer can either be passed around client/server, or probably better stored server-side and kept track of.
-        // Currently unimplemented.
-        GGML_LOG_ERROR("tensor->extra populated by the backend, this is currently unsupported.\n");
-        return false;
+        // The backend (e.g. OpenCL) stored device-local metadata on this tensor.
+        // Persist it keyed by the tensor's data pointer so it can be restored on
+        // subsequent ops, which rebuild the ggml_tensor via deserialize_tensor.
+        tensor_extras[reinterpret_cast<uint64_t>(tensor->data)] = tensor->extra;
     }
 
     return true;
@@ -1395,6 +1413,14 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     }
     ggml_status status = ggml_backend_graph_compute(backends[device], graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
+    // Persist backend-local metadata (e.g. OpenCL) for compute-graph tensors, so a
+    // later get_tensor on a graph output can restore it (see deserialize_tensor).
+    for (int i = 0; i < graph->n_nodes; i++) {
+        ggml_tensor * node = graph->nodes[i];
+        if (node != nullptr && node->extra != nullptr) {
+            tensor_extras[reinterpret_cast<uint64_t>(node->data)] = node->extra;
+        }
+    }
     stored_graphs[device].graph = graph;
     if (RPC_DEBUG) {
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
