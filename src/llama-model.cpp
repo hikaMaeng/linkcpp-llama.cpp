@@ -1478,7 +1478,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
     }
-    ml.done_getting_tensors();
+    ml.done_getting_tensors(ml.partial_load);
 
     // Tied NVFP4 output is valid when no separate LM-head scale tensors are present.
     // If sidecar scales exist, the output weight must be an actual output tensor.
@@ -1493,7 +1493,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // A stage references sparse windows inside a shared GGUF.  Mapping is
+    // still required for the selected tensors, but readahead of every shard
+    // would fault the entire model into this rank's page cache.
+    ml.init_mappings(!ml.partial_load, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2307,6 +2310,8 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.linkcpp_layer_begin         =*/ -1,
+        /*.linkcpp_layer_end           =*/ -1,
     };
 
     return result;

@@ -79,6 +79,9 @@ struct llama_model_loader {
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;
+    bool partial_load = false;
+    int32_t linkcpp_layer_begin = -1;
+    int32_t linkcpp_layer_end   = -1;
 
     llama_files files;
     llama_ftype ftype;
