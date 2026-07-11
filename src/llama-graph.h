@@ -697,6 +697,9 @@ struct llm_graph_params {
 
     uint32_t n_outputs;
 
+    int32_t linkcpp_layer_begin;
+    int32_t linkcpp_layer_end;
+
     llm_graph_cb cb;
 
     llm_graph_result * res;
@@ -716,6 +719,9 @@ struct llm_graph_params {
                 (!ubatch.embd  && !other.ubatch.embd)  ||
                 (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
             );
+
+        can_reuse_ubatch &= linkcpp_layer_begin == other.linkcpp_layer_begin;
+        can_reuse_ubatch &= linkcpp_layer_end   == other.linkcpp_layer_end;
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences

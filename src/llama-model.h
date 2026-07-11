@@ -646,6 +646,8 @@ struct llama_model {
 
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
+    int32_t linkcpp_layer_begin() const { return params.linkcpp_layer_begin; }
+    int32_t linkcpp_layer_end()   const { return params.linkcpp_layer_end; }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

@@ -2417,6 +2417,8 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
+        /*.linkcpp_layer_begin =*/ model.linkcpp_layer_begin(),
+        /*.linkcpp_layer_end   =*/ model.linkcpp_layer_end(),
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };

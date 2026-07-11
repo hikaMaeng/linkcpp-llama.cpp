@@ -214,7 +214,12 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
-    GGML_ASSERT(out_ids);
+    // A non-final linkcpp stage returns its hidden state before output-row
+    // selection, so this optional input is not reachable by its graph and is
+    // intentionally left unallocated by the scheduler.
+    if (!out_ids || !out_ids->buffer) {
+        return;
+    }
 
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -2160,8 +2165,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
     // ref: https://github.com/ggml-org/llama.cpp/pull/18550
     std::array<ggml_tensor *, 2> inps;
 
-    // token embeddings path (ubatch.token != nullptr)
-    {
+    // token embeddings path (ubatch.token != nullptr).  Rank-local stages
+    // after the first one intentionally have no token embedding tensor and
+    // select the raw hidden-state embedding input below instead.
+    if (tok_embd) {
         auto & cur = inps[0];
 
         cur = ggml_get_rows(ctx0, tok_embd, inp->tokens);
@@ -2187,6 +2194,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
         if (n_embd_inp != n_embd) {
             cur = ggml_pad(ctx0, cur, hparams.n_embd_inp() - n_embd, 0, 0, 0);
         }
+    } else {
+        inps[0] = inp->embd;
     }
 
     // vector embeddings path (ubatch.embd != nullptr)
