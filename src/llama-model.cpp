@@ -2282,6 +2282,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
 
     llm->res->set_outputs(params);
+    llm->res->apply_linkcpp_stage(params);
 
     return llm->res->get_gf();
 }

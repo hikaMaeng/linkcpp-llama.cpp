@@ -1140,28 +1140,27 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // A linkcpp stage owns only a contiguous decoder-layer window.  Keep
-        // the token/input tensors on the first stage and output tensors on the
-        // last stage.  Returning before a ggml tensor is created also excludes
-        // the weight from mmap ranges and backend allocation.
+        // A linkcpp stage still creates metadata tensors for the complete
+        // model so every architecture can build its normal graph. Non-owned
+        // tensors remain CPU-mmap backed and are pruned before scheduling;
+        // only the rank-local window is eligible for accelerator allocation.
+        bool linkcpp_owned = true;
         if (linkcpp_layer_begin >= 0 && linkcpp_layer_end >= linkcpp_layer_begin) {
-            bool owned = true;
             if (info.layer == LLM_TENSOR_LAYER_REPEATING) {
-                owned = linkcpp_layer_begin <= tn.bid && tn.bid < linkcpp_layer_end;
+                linkcpp_owned = linkcpp_layer_begin <= tn.bid && tn.bid < linkcpp_layer_end;
             } else if (info.layer == LLM_TENSOR_LAYER_INPUT) {
-                owned = linkcpp_layer_begin == 0;
+                linkcpp_owned = linkcpp_layer_begin == 0;
             } else if (info.layer == LLM_TENSOR_LAYER_OUTPUT) {
-                owned = linkcpp_layer_end == hparams.n_layer_all;
+                linkcpp_owned = linkcpp_layer_end == hparams.n_layer_all;
             }
-            if (!owned) {
-                partial_load = true;
-                return nullptr;
-            }
+            partial_load = true;
         }
 
         // select the buffer type for this tensor
         const buft_list_t * buft_list;
-        switch (info.layer) {
+        if (!linkcpp_owned) {
+            buft_list = buft_list_cpu;
+        } else switch (info.layer) {
             case LLM_TENSOR_LAYER_INPUT:
                 buft_list = buft_list_input;
                 break;

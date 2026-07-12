@@ -334,6 +334,17 @@ extern "C" {
         int32_t linkcpp_layer_end;
     };
 
+    // linkcpp generic graph cut-set tensor descriptor. This experimental ABI
+    // is versioned by linkcpp-stage-v2 and intentionally contains no model-
+    // architecture fields.
+    struct llama_linkcpp_tensor_desc {
+        int32_t  type;
+        int32_t  n_dims;
+        int64_t  ne[4];
+        uint64_t nbytes;
+        char     name[64];
+    };
+
     struct llama_sampler_seq_config {
         llama_seq_id           seq_id;
         struct llama_sampler * sampler;
@@ -970,6 +981,17 @@ extern "C" {
     LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,
               struct llama_batch   batch);
+
+    LLAMA_API int32_t llama_linkcpp_input_count (const struct llama_context * ctx);
+    LLAMA_API int32_t llama_linkcpp_output_count(const struct llama_context * ctx);
+    LLAMA_API bool llama_linkcpp_input_desc (
+            const struct llama_context * ctx, int32_t index, struct llama_linkcpp_tensor_desc * desc);
+    LLAMA_API bool llama_linkcpp_output_desc(
+            const struct llama_context * ctx, int32_t index, struct llama_linkcpp_tensor_desc * desc);
+    LLAMA_API bool llama_linkcpp_input_set(
+            struct llama_context * ctx, int32_t index, const void * data, size_t size);
+    LLAMA_API bool llama_linkcpp_output_get(
+            const struct llama_context * ctx, int32_t index, void * data, size_t size);
 
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)

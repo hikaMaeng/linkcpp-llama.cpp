@@ -788,12 +788,16 @@ public:
     virtual ~llm_graph_result() = default;
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
+    ggml_tensor * get_inp_embd_raw() const { return t_inp_embd_raw; }
     ggml_tensor * get_logits()      const { return t_logits; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
+    ggml_tensor * get_layer_out(int il) const { return t_layer_out[il]; }
+    const std::vector<ggml_tensor *> & get_linkcpp_inputs() const { return t_linkcpp_inputs; }
+    const std::vector<ggml_tensor *> & get_linkcpp_outputs() const { return t_linkcpp_outputs; }
 
     ggml_cgraph  * get_gf()  const { return gf; }
     ggml_context * get_ctx() const { return ctx_compute.get(); }
@@ -803,7 +807,9 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    bool set_linkcpp_inputs(const std::vector<std::vector<uint8_t>> & payloads);
     void set_outputs(const llm_graph_params & params);
+    void apply_linkcpp_stage(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it
     // this can only be done if we determine that the resulting graph using the new graph parameters
@@ -818,6 +824,7 @@ public:
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
+    ggml_tensor * t_inp_embd_raw = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
@@ -825,6 +832,10 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::vector<ggml_tensor *> t_layer_out;
+    std::vector<ggml_tensor *> t_linkcpp_inputs;
+    std::vector<ggml_tensor *> t_linkcpp_input_nodes;
+    std::vector<ggml_tensor *> t_linkcpp_outputs;
 
     std::map<llama_seq_id, ggml_tensor *> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor *> t_candidates;

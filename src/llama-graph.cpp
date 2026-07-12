@@ -13,13 +13,15 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 #include <numeric>
 #include <sstream>
 #include <string>
-#include <unordered_set>
 
 // dedup helpers
 
@@ -1192,6 +1194,7 @@ int64_t llm_graph_result::get_max_nodes() const {
 
 void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
+    t_inp_embd_raw = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
     t_embd        = nullptr;
@@ -1199,7 +1202,12 @@ void llm_graph_result::reset() {
     t_h_nextn     = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS);
+    t_layer_out.resize(LLAMA_MAX_LAYERS);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+    std::fill(t_layer_out.begin(), t_layer_out.end(), nullptr);
+    t_linkcpp_inputs.clear();
+    t_linkcpp_input_nodes.clear();
+    t_linkcpp_outputs.clear();
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -1271,6 +1279,112 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             ggml_set_output(t);
         }
     }
+}
+
+void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
+    const int begin = params.linkcpp_layer_begin;
+    const int end   = params.linkcpp_layer_end;
+    const int n_layer = params.hparams.n_layer();
+    if (begin < 0 || end < 0) {
+        return;
+    }
+    GGML_ASSERT(0 <= begin && begin < end && end <= n_layer);
+
+    ggml_tensor * output = end < n_layer ? get_layer_out(end - 1) : t_logits;
+    GGML_ASSERT(output != nullptr && "architecture has no generic stage output marker");
+
+    ggml_tensor ** nodes = ggml_graph_nodes(gf);
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    std::unordered_map<ggml_tensor *, int> node_index;
+    node_index.reserve((size_t) n_nodes);
+    for (int i = 0; i < n_nodes; ++i) {
+        node_index[nodes[i]] = i;
+    }
+    auto cut_after = [&](ggml_tensor * boundary) {
+        std::vector<ggml_tensor *> cut;
+        auto boundary_it = node_index.find(boundary);
+        GGML_ASSERT(boundary_it != node_index.end());
+        const int boundary_index = boundary_it->second;
+        std::unordered_set<ggml_tensor *> seen;
+        for (int i = boundary_index + 1; i < n_nodes; ++i) {
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                ggml_tensor * src = nodes[i]->src[j];
+                auto source_it = node_index.find(src);
+                if (source_it != node_index.end() && source_it->second <= boundary_index
+                    && seen.insert(src).second) {
+                    cut.push_back(src);
+                }
+            }
+        }
+        std::sort(cut.begin(), cut.end(), [&](ggml_tensor * a, ggml_tensor * b) {
+            return node_index[a] < node_index[b];
+        });
+        return cut;
+    };
+
+    if (end < n_layer) {
+        t_linkcpp_outputs = cut_after(output);
+        GGML_ASSERT(std::find(t_linkcpp_outputs.begin(), t_linkcpp_outputs.end(), output)
+                    != t_linkcpp_outputs.end());
+    }
+
+    if (begin > 0) {
+        ggml_tensor * previous = get_layer_out(begin - 1);
+        GGML_ASSERT(previous != nullptr && "architecture has no generic stage input marker");
+        t_linkcpp_inputs = cut_after(previous);
+        for (size_t cut_index = 0; cut_index < t_linkcpp_inputs.size(); ++cut_index) {
+            ggml_tensor * original = t_linkcpp_inputs[cut_index];
+            ggml_tensor * input = nullptr;
+            if (original == previous && t_inp_embd_raw
+                && original->type == t_inp_embd_raw->type
+                && ggml_are_same_shape(original, t_inp_embd_raw)) {
+                input = t_inp_embd_raw;
+            } else {
+                input = ggml_new_tensor(
+                    ctx_compute.get(), original->type, ggml_n_dims(original), original->ne);
+                memcpy(input->nb, original->nb, sizeof(input->nb));
+                ggml_format_name(input, "linkcpp_in_%zu_%s", cut_index, ggml_get_name(original));
+                ggml_set_input(input);
+            }
+            t_linkcpp_input_nodes.push_back(input);
+            for (int i = 0; i < n_nodes; ++i) {
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (nodes[i]->src[j] == original) {
+                        nodes[i]->src[j] = input;
+                    }
+                }
+            }
+        }
+    }
+
+    ggml_graph_clear(gf);
+    if (end < n_layer) {
+        for (ggml_tensor * tensor : t_linkcpp_outputs) {
+            ggml_build_forward_expand(gf, tensor);
+            ggml_set_output(tensor);
+        }
+    } else {
+        ggml_build_forward_expand(gf, output);
+        ggml_set_output(output);
+    }
+    if (end < n_layer) {
+        t_embd = output;
+        t_logits = nullptr;
+    }
+}
+
+bool llm_graph_result::set_linkcpp_inputs(const std::vector<std::vector<uint8_t>> & payloads) {
+    if (payloads.size() != t_linkcpp_input_nodes.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < payloads.size(); ++i) {
+        ggml_tensor * tensor = t_linkcpp_input_nodes[i];
+        if (payloads[i].size() != ggml_nbytes(tensor) || tensor->buffer == nullptr) {
+            return false;
+        }
+        ggml_backend_tensor_set(tensor, payloads[i].data(), 0, payloads[i].size());
+    }
+    return true;
 }
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
@@ -1364,6 +1478,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
+    if (il >= 0 && il < (int) res->t_layer_out.size()
+        && (strcmp(name, "l_out") == 0 || strcmp(name, "layer_out") == 0)) {
+        res->t_layer_out[il] = cur;
+    }
     if (cb_func) {
         cb_func(ubatch, cur, name, il);
     }
@@ -2160,6 +2278,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
     cb(inp->embd, "inp_embd", -1);
     ggml_set_input(inp->embd);
+    res->t_inp_embd_raw = inp->embd;
 
     // select one of the 2 inputs, based on the batch contents
     // ref: https://github.com/ggml-org/llama.cpp/pull/18550

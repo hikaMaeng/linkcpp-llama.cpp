@@ -190,10 +190,6 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    const int layer_begin = params.linkcpp_layer_begin < 0 ? 0 : params.linkcpp_layer_begin;
-    const int layer_end = params.linkcpp_layer_end < 0 ? (int) n_layer : std::min<int>(params.linkcpp_layer_end, (int) n_layer);
-    GGML_ASSERT(0 <= layer_begin && layer_begin <= layer_end && layer_end <= n_layer);
-
     ggml_tensor * inp_per_layer = nullptr;
     if (model.per_layer_tok_embd) {
         inp_per_layer = build_inp_per_layer();
@@ -203,7 +199,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
     }
 
-    for (int il = layer_begin; il < layer_end; ++il) {
+    for (int il = 0; il < n_layer; ++il) {
         const int64_t n_embd_head = hparams.n_embd_head_k(il);
         GGML_ASSERT(n_embd_head == hparams.n_embd_head_v(il));
 
@@ -379,7 +375,7 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
             ggml_tensor * inp_this_layer = ggml_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
             // TODO @ngxson : improve this
-            if (il == layer_end - 1 && layer_end == n_layer && inp_out_ids && cparams.embeddings_nextn_masked) {
+            if (il == n_layer - 1 && inp_out_ids && cparams.embeddings_nextn_masked) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -405,13 +401,6 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
         inpL = cur;
     }
     cur = inpL;
-
-    if (layer_end < n_layer) {
-        cb(cur, "linkcpp_stage_hidden", layer_end - 1);
-        res->t_embd = cur;
-        ggml_build_forward_expand(gf, cur);
-        return;
-    }
 
     cur = build_norm(cur,
             model.output_norm, nullptr,
