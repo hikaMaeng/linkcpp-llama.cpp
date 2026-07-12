@@ -1314,6 +1314,36 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
         for (const auto & item : t_sampled_probs) add_terminal(item.second);
     }
 
+    // The coordinator rank must expose the same terminal tensor surface as a
+    // full graph. The external stage executor fills these allocated input
+    // slots after the local prefix graph completes, so existing llama.cpp
+    // logits/embedding/sampling extraction remains unchanged.
+    if (begin == 0 && end < n_layer) {
+        std::unordered_map<ggml_tensor *, ggml_tensor *> placeholders;
+        auto make_placeholder = [&](ggml_tensor * original) -> ggml_tensor * {
+            if (!original) return nullptr;
+            auto found = placeholders.find(original);
+            if (found != placeholders.end()) return found->second;
+            ggml_tensor * placeholder = ggml_new_tensor(
+                ctx_compute.get(), original->type, ggml_n_dims(original), original->ne);
+            memcpy(placeholder->nb, original->nb, sizeof(placeholder->nb));
+            ggml_format_name(placeholder, "%s", ggml_get_name(original));
+            ggml_set_input(placeholder);
+            ggml_set_output(placeholder);
+            placeholders.emplace(original, placeholder);
+            t_linkcpp_terminals.push_back(placeholder);
+            return placeholder;
+        };
+        t_logits      = make_placeholder(t_logits);
+        t_embd        = make_placeholder(t_embd);
+        t_embd_pooled = make_placeholder(t_embd_pooled);
+        t_h_nextn     = make_placeholder(t_h_nextn);
+        for (auto & item : t_sampled_logits) item.second = make_placeholder(item.second);
+        for (auto & item : t_candidates)     item.second = make_placeholder(item.second);
+        for (auto & item : t_sampled)        item.second = make_placeholder(item.second);
+        for (auto & item : t_sampled_probs)  item.second = make_placeholder(item.second);
+    }
+
     ggml_tensor * output = t_logits ? t_logits : (t_embd_pooled ? t_embd_pooled : t_embd);
     GGML_ASSERT(output != nullptr && "architecture has no graph output");
 
@@ -1421,11 +1451,10 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
                 const bool written_state = std::any_of(
                     prefix_written_storage.begin(), prefix_written_storage.end(),
                     [&](ggml_tensor * written) { return same_storage(storage_root(src), written); });
-                if (source_it != node_index.end()
+                const bool crossing_node = source_it != node_index.end()
                     && layer_of(src) < boundary_layer
-                    && (layer_of(src) >= 0
-                        || depends_on_primary(src)
-                        || written_state)
+                    && (layer_of(src) >= 0 || depends_on_primary(src) || written_state);
+                if (crossing_node
                     && seen.insert(src).second) {
                     cut.push_back(src);
                 }
@@ -1483,11 +1512,17 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
             ggml_build_forward_expand(gf, tensor);
             ggml_set_output(tensor);
         }
+        if (begin == 0) {
+            for (ggml_tensor * tensor : t_linkcpp_terminals) {
+                ggml_build_forward_expand(gf, tensor);
+                ggml_set_output(tensor);
+            }
+        }
     } else {
         ggml_build_forward_expand(gf, output);
         ggml_set_output(output);
     }
-    if (end < n_layer) {
+    if (end < n_layer && begin > 0) {
         t_logits = nullptr;
         t_embd = nullptr;
         t_embd_pooled = nullptr;

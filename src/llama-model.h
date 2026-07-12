@@ -648,6 +648,8 @@ struct llama_model {
     llama_split_mode split_mode() const;
     int32_t linkcpp_layer_begin() const { return params.linkcpp_layer_begin; }
     int32_t linkcpp_layer_end()   const { return params.linkcpp_layer_end; }
+    llama_linkcpp_stage_executor linkcpp_stage_executor() const { return params.linkcpp_stage_executor; }
+    void * linkcpp_stage_executor_user_data() const { return params.linkcpp_stage_executor_user_data; }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

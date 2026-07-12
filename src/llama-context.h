@@ -150,8 +150,11 @@ struct llama_context {
     bool linkcpp_output_desc(int32_t index, llama_linkcpp_tensor_desc * desc) const;
     bool linkcpp_terminal_desc(int32_t index, llama_linkcpp_tensor_desc * desc) const;
     bool linkcpp_input_set(int32_t index, const void * data, size_t size);
+    bool linkcpp_input_set_tensor(const llama_linkcpp_tensor_desc * desc, const void * data, size_t size);
+    void linkcpp_input_clear();
     bool linkcpp_output_get(int32_t index, void * data, size_t size) const;
     bool linkcpp_terminal_get(int32_t index, void * data, size_t size) const;
+    bool linkcpp_terminal_set(int32_t index, const void * data, size_t size);
 
     //
     // state save/load
@@ -373,6 +376,7 @@ private:
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
     std::vector<std::vector<uint8_t>> linkcpp_input_payloads;
+    std::vector<llama_linkcpp_tensor_desc> linkcpp_input_payload_descs;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

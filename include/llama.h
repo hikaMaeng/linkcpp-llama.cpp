@@ -251,6 +251,40 @@ extern "C" {
         int8_t       *  logits;   // TODO: rename this to "output"
     } llama_batch;
 
+    enum llama_linkcpp_stage_flags {
+        LLAMA_LINKCPP_STAGE_FLAG_ENCODER = 1u << 0,
+    };
+
+    // A non-owning view of the exact micro-batch being executed. All pointers
+    // remain valid only for the duration of the stage executor callback.
+    struct llama_linkcpp_stage_invocation {
+        uint32_t version;
+        uint32_t flags;
+        uint32_t n_tokens;
+        uint32_t n_seq_tokens;
+        uint32_t n_seqs;
+        uint32_t n_seqs_unq;
+        uint32_t n_pos;
+        uint32_t reserved;
+        const llama_pos     * pos;
+        const int32_t       * n_seq_id;
+        llama_seq_id * const * seq_id;
+        const int8_t        * output;
+    };
+
+    typedef bool (*llama_linkcpp_stage_executor)(
+            struct llama_context * ctx,
+            const struct llama_linkcpp_stage_invocation * invocation,
+            void * user_data);
+
+    struct llama_linkcpp_runtime_params {
+        const char * model_path;
+        int32_t layer_begin;
+        int32_t layer_end;
+        llama_linkcpp_stage_executor executor;
+        void * executor_user_data;
+    };
+
     enum llama_model_kv_override_type {
         LLAMA_KV_OVERRIDE_TYPE_INT,
         LLAMA_KV_OVERRIDE_TYPE_FLOAT,
@@ -332,6 +366,8 @@ extern "C" {
         // Both values must be negative for the normal upstream full-model path.
         int32_t linkcpp_layer_begin;
         int32_t linkcpp_layer_end;
+        llama_linkcpp_stage_executor linkcpp_stage_executor;
+        void * linkcpp_stage_executor_user_data;
     };
 
     // linkcpp generic graph cut-set tensor descriptor. This experimental ABI
@@ -469,6 +505,14 @@ extern "C" {
     // TODO: update API to start accepting pointers to params structs (https://github.com/ggml-org/llama.cpp/discussions/9172)
     LLAMA_API struct llama_model_params          llama_model_default_params(void);
     LLAMA_API struct llama_context_params        llama_context_default_params(void);
+
+    // Configure one process-local distributed target before loading it through
+    // an unmodified llama.cpp front end such as llama-server. The exact model
+    // path match prevents draft, projector, and router models from inheriting
+    // the stage window accidentally.
+    LLAMA_API bool llama_linkcpp_runtime_configure(
+            const struct llama_linkcpp_runtime_params * params);
+    LLAMA_API void llama_linkcpp_runtime_clear(void);
     LLAMA_API struct llama_sampler_chain_params  llama_sampler_chain_default_params(void);
     LLAMA_API struct llama_model_quantize_params llama_model_quantize_default_params(void);
 
@@ -998,10 +1042,18 @@ extern "C" {
             const struct llama_context * ctx, int32_t index, struct llama_linkcpp_tensor_desc * desc);
     LLAMA_API bool llama_linkcpp_input_set(
             struct llama_context * ctx, int32_t index, const void * data, size_t size);
+    LLAMA_API bool llama_linkcpp_input_set_tensor(
+            struct llama_context * ctx,
+            const struct llama_linkcpp_tensor_desc * desc,
+            const void * data,
+            size_t size);
+    LLAMA_API void llama_linkcpp_input_clear(struct llama_context * ctx);
     LLAMA_API bool llama_linkcpp_output_get(
             const struct llama_context * ctx, int32_t index, void * data, size_t size);
     LLAMA_API bool llama_linkcpp_terminal_get(
             const struct llama_context * ctx, int32_t index, void * data, size_t size);
+    LLAMA_API bool llama_linkcpp_terminal_set(
+            struct llama_context * ctx, int32_t index, const void * data, size_t size);
 
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)

@@ -2313,6 +2313,8 @@ llama_model_params llama_model_default_params() {
         /*.no_alloc                    =*/ false,
         /*.linkcpp_layer_begin         =*/ -1,
         /*.linkcpp_layer_end           =*/ -1,
+        /*.linkcpp_stage_executor      =*/ nullptr,
+        /*.linkcpp_stage_executor_user_data =*/ nullptr,
     };
 
     return result;

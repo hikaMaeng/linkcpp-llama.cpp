@@ -1361,8 +1361,45 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             model.linkcpp_layer_begin() > 0,
             model.linkcpp_layer_end() >= 0
                 && model.linkcpp_layer_end() < (int32_t) model.hparams.n_layer());
-        if (!res->set_linkcpp_inputs(linkcpp_input_payloads)) {
-            LLAMA_LOG_ERROR("%s: linkcpp stage input cut-set mismatch\n", __func__);
+        const auto * stage_payloads = &linkcpp_input_payloads;
+        std::vector<std::vector<uint8_t>> ordered_payloads;
+        if (!linkcpp_input_payload_descs.empty()
+            && linkcpp_input_payload_descs.size() == linkcpp_input_payloads.size()) {
+            const auto & expected = res->get_linkcpp_inputs();
+            std::vector<bool> used(linkcpp_input_payloads.size(), false);
+            ordered_payloads.reserve(expected.size());
+            stage_payloads = &ordered_payloads;
+            for (const ggml_tensor * tensor : expected) {
+                size_t found = linkcpp_input_payloads.size();
+                for (size_t i = 0; i < linkcpp_input_payloads.size(); ++i) {
+                    const auto & desc = linkcpp_input_payload_descs[i];
+                    if (!used[i]
+                        && desc.type == (int32_t) tensor->type
+                        && desc.n_dims == ggml_n_dims(tensor)
+                        && desc.nbytes == ggml_nbytes(tensor)
+                        && memcmp(desc.ne, tensor->ne, sizeof(desc.ne)) == 0
+                        && memcmp(desc.nb, tensor->nb, sizeof(desc.nb)) == 0
+                        && strcmp(desc.name, ggml_get_name(tensor)) == 0) {
+                        found = i;
+                        break;
+                    }
+                }
+                if (found == linkcpp_input_payloads.size()) {
+                    ordered_payloads.clear();
+                    break;
+                }
+                used[found] = true;
+                ordered_payloads.push_back(linkcpp_input_payloads[found]);
+            }
+            if (ordered_payloads.size() != expected.size()
+                || expected.size() != linkcpp_input_payloads.size()) {
+                ordered_payloads.clear();
+                ordered_payloads.emplace_back();
+            }
+        }
+        if (!res->set_linkcpp_inputs(*stage_payloads)) {
+            LLAMA_LOG_ERROR("%s: linkcpp stage input cut-set mismatch: expected=%zu received=%zu\n",
+                    __func__, res->get_linkcpp_inputs().size(), stage_payloads->size());
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
@@ -1375,6 +1412,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (model.linkcpp_stage_executor()
+        && model.linkcpp_layer_begin() == 0
+        && model.linkcpp_layer_end() >= 0
+        && model.linkcpp_layer_end() < (int32_t) model.hparams.n_layer()) {
+        const llama_linkcpp_stage_invocation invocation = {
+            /*.version      =*/ 1,
+            /*.flags        =*/ gtype == LLM_GRAPH_TYPE_ENCODER ? (uint32_t) LLAMA_LINKCPP_STAGE_FLAG_ENCODER : 0u,
+            /*.n_tokens     =*/ ubatch.n_tokens,
+            /*.n_seq_tokens =*/ ubatch.n_seq_tokens,
+            /*.n_seqs       =*/ ubatch.n_seqs,
+            /*.n_seqs_unq   =*/ ubatch.n_seqs_unq,
+            /*.n_pos        =*/ ubatch.n_pos,
+            /*.reserved     =*/ 0,
+            /*.pos          =*/ ubatch.pos,
+            /*.n_seq_id     =*/ ubatch.n_seq_id,
+            /*.seq_id       =*/ ubatch.seq_id,
+            /*.output       =*/ ubatch.output,
+        };
+        if (!model.linkcpp_stage_executor()(this, &invocation, model.linkcpp_stage_executor_user_data())) {
+            LLAMA_LOG_ERROR("%s: linkcpp stage executor failed\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -1457,7 +1519,22 @@ bool llama_context::linkcpp_input_set(int32_t index, const void * data, size_t s
         linkcpp_input_payloads.resize((size_t) index + 1);
     }
     linkcpp_input_payloads[index].assign((const uint8_t *) data, (const uint8_t *) data + size);
+    linkcpp_input_payload_descs.clear();
     return true;
+}
+
+bool llama_context::linkcpp_input_set_tensor(
+        const llama_linkcpp_tensor_desc * desc, const void * data, size_t size) {
+    if (!desc || !data || size != desc->nbytes) return false;
+    linkcpp_input_payload_descs.push_back(*desc);
+    linkcpp_input_payloads.emplace_back(
+        (const uint8_t *) data, (const uint8_t *) data + size);
+    return true;
+}
+
+void llama_context::linkcpp_input_clear() {
+    linkcpp_input_payloads.clear();
+    linkcpp_input_payload_descs.clear();
 }
 
 bool llama_context::linkcpp_output_get(int32_t index, void * data, size_t size) const {
@@ -1473,6 +1550,14 @@ bool llama_context::linkcpp_terminal_get(int32_t index, void * data, size_t size
     if (index < 0 || index >= (int32_t) tensors.size() || !data
         || size != ggml_nbytes(tensors[index]) || tensors[index]->buffer == nullptr) return false;
     ggml_backend_tensor_get(tensors[index], data, 0, size);
+    return true;
+}
+
+bool llama_context::linkcpp_terminal_set(int32_t index, const void * data, size_t size) {
+    const auto & tensors = gf_res_prev->get_linkcpp_terminals();
+    if (index < 0 || index >= (int32_t) tensors.size() || !data
+        || size != ggml_nbytes(tensors[index]) || tensors[index]->buffer == nullptr) return false;
+    ggml_backend_tensor_set(tensors[index], data, 0, size);
     return true;
 }
 
@@ -1942,8 +2027,23 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         ggml_status status;
+        llama_ubatch stage_ubatch = ubatch;
+        std::vector<int8_t> stage_output;
+        const bool force_stage_output = n_outputs == 0
+            && model.linkcpp_stage_executor()
+            && model.linkcpp_layer_begin() == 0
+            && model.linkcpp_layer_end() >= 0
+            && model.linkcpp_layer_end() < (int32_t) model.hparams.n_layer();
+        if (force_stage_output) {
+            stage_output.assign(ubatch.output, ubatch.output + ubatch.n_tokens);
+            stage_output.back() = 1;
+            stage_ubatch.output = stage_output.data();
+            n_outputs = 1;
+        }
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const auto * res = process_ubatch(
+            stage_ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        if (force_stage_output) n_outputs = 0;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -4207,6 +4307,18 @@ bool llama_linkcpp_input_set(
     return ctx && ctx->linkcpp_input_set(index, data, size);
 }
 
+bool llama_linkcpp_input_set_tensor(
+        llama_context * ctx,
+        const llama_linkcpp_tensor_desc * desc,
+        const void * data,
+        size_t size) {
+    return ctx && ctx->linkcpp_input_set_tensor(desc, data, size);
+}
+
+void llama_linkcpp_input_clear(llama_context * ctx) {
+    if (ctx) ctx->linkcpp_input_clear();
+}
+
 bool llama_linkcpp_output_get(
         const llama_context * ctx, int32_t index, void * data, size_t size) {
     return ctx && ctx->linkcpp_output_get(index, data, size);
@@ -4215,6 +4327,11 @@ bool llama_linkcpp_output_get(
 bool llama_linkcpp_terminal_get(
         const llama_context * ctx, int32_t index, void * data, size_t size) {
     return ctx && ctx->linkcpp_terminal_get(index, data, size);
+}
+
+bool llama_linkcpp_terminal_set(
+        llama_context * ctx, int32_t index, const void * data, size_t size) {
+    return ctx && ctx->linkcpp_terminal_set(index, data, size);
 }
 
 //
