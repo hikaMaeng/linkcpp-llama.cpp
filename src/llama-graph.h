@@ -95,6 +95,8 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
+    virtual bool is_primary_model_input() const { return false; }
+
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
     virtual bool can_reuse(const llm_graph_params & params) {
@@ -117,6 +119,8 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
+    bool is_primary_model_input() const override { return true; }
+
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
@@ -132,6 +136,8 @@ public:
     virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+
+    bool is_primary_model_input() const override { return true; }
 
     bool can_reuse(const llm_graph_params & params) override;
 
@@ -795,7 +801,6 @@ public:
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
-    ggml_tensor * get_layer_out(int il) const { return t_layer_out[il]; }
     const std::vector<ggml_tensor *> & get_linkcpp_inputs() const { return t_linkcpp_inputs; }
     const std::vector<ggml_tensor *> & get_linkcpp_outputs() const { return t_linkcpp_outputs; }
 
@@ -806,7 +811,7 @@ public:
 
     void reset();
 
-    void set_inputs(const llama_ubatch * ubatch);
+    void set_inputs(const llama_ubatch * ubatch, bool skip_primary_model_input = false);
     bool set_linkcpp_inputs(const std::vector<std::vector<uint8_t>> & payloads);
     void set_outputs(const llm_graph_params & params);
     void apply_linkcpp_stage(const llm_graph_params & params);
@@ -832,7 +837,6 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
-    std::vector<ggml_tensor *> t_layer_out;
     std::vector<ggml_tensor *> t_linkcpp_inputs;
     std::vector<ggml_tensor *> t_linkcpp_input_nodes;
     std::vector<ggml_tensor *> t_linkcpp_outputs;

@@ -1356,7 +1356,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        res->set_inputs(&ubatch, model.linkcpp_layer_begin() > 0);
         if (!res->set_linkcpp_inputs(linkcpp_input_payloads)) {
             LLAMA_LOG_ERROR("%s: linkcpp stage input cut-set mismatch\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -3426,7 +3426,7 @@ void llama_context::opt_epoch_iter(
             ggml_opt_prepare_alloc(opt_ctx, ctx_compute_opt, gf, res->get_inp_tokens(), res->get_logits());
             ggml_opt_alloc(opt_ctx, train);
 
-            res->set_inputs(&ubatch);
+            res->set_inputs(&ubatch, model.linkcpp_layer_begin() > 0);
             {
                 struct ggml_tensor * labels = ggml_opt_labels(opt_ctx);
                 GGML_ASSERT(labels->ne[1] == n_ubatch);

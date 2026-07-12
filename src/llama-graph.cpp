@@ -1202,9 +1202,7 @@ void llm_graph_result::reset() {
     t_h_nextn     = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS);
-    t_layer_out.resize(LLAMA_MAX_LAYERS);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
-    std::fill(t_layer_out.begin(), t_layer_out.end(), nullptr);
     t_linkcpp_inputs.clear();
     t_linkcpp_input_nodes.clear();
     t_linkcpp_outputs.clear();
@@ -1231,8 +1229,11 @@ void llm_graph_result::reset() {
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }
 
-void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+void llm_graph_result::set_inputs(const llama_ubatch * ubatch, bool skip_primary_model_input) {
     for (auto & input : inputs) {
+        if (skip_primary_model_input && input->is_primary_model_input()) {
+            continue;
+        }
         input->set_input(ubatch);
     }
 }
@@ -1290,8 +1291,8 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
     }
     GGML_ASSERT(0 <= begin && begin < end && end <= n_layer);
 
-    ggml_tensor * output = end < n_layer ? get_layer_out(end - 1) : t_logits;
-    GGML_ASSERT(output != nullptr && "architecture has no generic stage output marker");
+    ggml_tensor * output = t_logits ? t_logits : (t_embd_pooled ? t_embd_pooled : t_embd);
+    GGML_ASSERT(output != nullptr && "architecture has no graph output");
 
     ggml_tensor ** nodes = ggml_graph_nodes(gf);
     const int n_nodes = ggml_graph_n_nodes(gf);
@@ -1300,17 +1301,72 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
     for (int i = 0; i < n_nodes; ++i) {
         node_index[nodes[i]] = i;
     }
-    auto cut_after = [&](ggml_tensor * boundary) {
+    std::unordered_map<ggml_tensor *, int> tensor_layer;
+    auto parse_layer = [](const ggml_tensor * tensor) {
+        const char * marker = strstr(ggml_get_name(tensor), "blk.");
+        if (marker == nullptr) {
+            return -1;
+        }
+        marker += 4;
+        int layer = 0;
+        bool has_digit = false;
+        while (*marker >= '0' && *marker <= '9') {
+            has_digit = true;
+            layer = layer * 10 + (*marker++ - '0');
+        }
+        return has_digit && *marker == '.' ? layer : -1;
+    };
+    std::function<int(ggml_tensor *)> layer_of = [&](ggml_tensor * tensor) -> int {
+        if (tensor == nullptr) {
+            return -1;
+        }
+        auto cached = tensor_layer.find(tensor);
+        if (cached != tensor_layer.end()) {
+            return cached->second;
+        }
+        int layer = parse_layer(tensor);
+        tensor_layer[tensor] = layer;
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            layer = std::max(layer, layer_of(tensor->src[j]));
+        }
+        tensor_layer[tensor] = layer;
+        return layer;
+    };
+    for (int i = 0; i < n_nodes; ++i) {
+        layer_of(nodes[i]);
+    }
+
+    std::unordered_map<ggml_tensor *, bool> primary_dependency;
+    std::function<bool(ggml_tensor *)> depends_on_primary = [&](ggml_tensor * tensor) -> bool {
+        if (tensor == nullptr) {
+            return false;
+        }
+        auto cached = primary_dependency.find(tensor);
+        if (cached != primary_dependency.end()) {
+            return cached->second;
+        }
+        bool depends = tensor == t_inp_tokens || tensor == t_inp_embd_raw || tensor == t_inp_embd;
+        primary_dependency[tensor] = depends;
+        for (int j = 0; j < GGML_MAX_SRC && !depends; ++j) {
+            depends = depends_on_primary(tensor->src[j]);
+        }
+        primary_dependency[tensor] = depends;
+        return depends;
+    };
+
+    auto cut_at = [&](int boundary_layer) {
         std::vector<ggml_tensor *> cut;
-        auto boundary_it = node_index.find(boundary);
-        GGML_ASSERT(boundary_it != node_index.end());
-        const int boundary_index = boundary_it->second;
         std::unordered_set<ggml_tensor *> seen;
-        for (int i = boundary_index + 1; i < n_nodes; ++i) {
+        for (int i = 0; i < n_nodes; ++i) {
+            if (layer_of(nodes[i]) < boundary_layer) {
+                continue;
+            }
             for (int j = 0; j < GGML_MAX_SRC; ++j) {
                 ggml_tensor * src = nodes[i]->src[j];
                 auto source_it = node_index.find(src);
-                if (source_it != node_index.end() && source_it->second <= boundary_index
+                if (source_it != node_index.end()
+                    && layer_of(src) < boundary_layer
+                    && (layer_of(src) >= 0 || depends_on_primary(src))
                     && seen.insert(src).second) {
                     cut.push_back(src);
                 }
@@ -1323,30 +1379,26 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
     };
 
     if (end < n_layer) {
-        t_linkcpp_outputs = cut_after(output);
-        GGML_ASSERT(std::find(t_linkcpp_outputs.begin(), t_linkcpp_outputs.end(), output)
-                    != t_linkcpp_outputs.end());
+        t_linkcpp_outputs = cut_at(end);
+        GGML_ASSERT(!t_linkcpp_outputs.empty() && "graph has no outgoing stage cut-set");
     }
 
     if (begin > 0) {
-        ggml_tensor * previous = get_layer_out(begin - 1);
-        GGML_ASSERT(previous != nullptr && "architecture has no generic stage input marker");
-        t_linkcpp_inputs = cut_after(previous);
+        t_linkcpp_inputs = cut_at(begin);
+        GGML_ASSERT(!t_linkcpp_inputs.empty() && "graph has no incoming stage cut-set");
         for (size_t cut_index = 0; cut_index < t_linkcpp_inputs.size(); ++cut_index) {
             ggml_tensor * original = t_linkcpp_inputs[cut_index];
-            ggml_tensor * input = nullptr;
-            if (original == previous && t_inp_embd_raw
-                && original->type == t_inp_embd_raw->type
-                && ggml_are_same_shape(original, t_inp_embd_raw)) {
-                input = t_inp_embd_raw;
-            } else {
-                input = ggml_new_tensor(
-                    ctx_compute.get(), original->type, ggml_n_dims(original), original->ne);
-                memcpy(input->nb, original->nb, sizeof(input->nb));
-                ggml_format_name(input, "linkcpp_in_%zu_%s", cut_index, ggml_get_name(original));
-                ggml_set_input(input);
-            }
+            ggml_tensor * input = ggml_new_tensor(
+                ctx_compute.get(), original->type, ggml_n_dims(original), original->ne);
+            memcpy(input->nb, original->nb, sizeof(input->nb));
+            ggml_format_name(input, "linkcpp_in_%zu_%s", cut_index, ggml_get_name(original));
+            ggml_set_input(input);
             t_linkcpp_input_nodes.push_back(input);
+            for (ggml_tensor *& outgoing : t_linkcpp_outputs) {
+                if (outgoing == original) {
+                    outgoing = input;
+                }
+            }
             for (int i = 0; i < n_nodes; ++i) {
                 for (int j = 0; j < GGML_MAX_SRC; ++j) {
                     if (nodes[i]->src[j] == original) {
@@ -1357,7 +1409,16 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
         }
     }
 
+    LLAMA_LOG_DEBUG("linkcpp graph stage: layers=[%d,%d) inputs=%zu outputs=%zu\n",
+            begin, end, t_linkcpp_inputs.size(), t_linkcpp_outputs.size());
+
     ggml_graph_clear(gf);
+    for (int i = 0; i < n_nodes; ++i) {
+        const int layer = layer_of(nodes[i]);
+        if (begin <= layer && layer < end) {
+            ggml_build_forward_expand(gf, nodes[i]);
+        }
+    }
     if (end < n_layer) {
         for (ggml_tensor * tensor : t_linkcpp_outputs) {
             ggml_build_forward_expand(gf, tensor);
@@ -1368,8 +1429,9 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
         ggml_set_output(output);
     }
     if (end < n_layer) {
-        t_embd = output;
         t_logits = nullptr;
+        t_embd = nullptr;
+        t_embd_pooled = nullptr;
     }
 }
 
@@ -1478,10 +1540,6 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     }
 
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
-    if (il >= 0 && il < (int) res->t_layer_out.size()
-        && (strcmp(name, "l_out") == 0 || strcmp(name, "layer_out") == 0)) {
-        res->t_layer_out[il] = cur;
-    }
     if (cb_func) {
         cb_func(ubatch, cur, name, il);
     }
