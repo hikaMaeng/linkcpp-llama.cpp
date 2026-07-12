@@ -2315,6 +2315,8 @@ llama_model_params llama_model_default_params() {
         /*.linkcpp_layer_end           =*/ -1,
         /*.linkcpp_stage_executor      =*/ nullptr,
         /*.linkcpp_stage_executor_user_data =*/ nullptr,
+        /*.linkcpp_memory_executor     =*/ nullptr,
+        /*.linkcpp_memory_executor_user_data =*/ nullptr,
     };
 
     return result;

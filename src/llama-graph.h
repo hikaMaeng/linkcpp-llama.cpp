@@ -11,6 +11,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <unordered_map>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -825,6 +826,8 @@ public:
         bool skip_primary_model_input = false,
         bool skip_terminal_output_input = false);
     bool set_linkcpp_inputs(const std::vector<std::vector<uint8_t>> & payloads);
+    void set_linkcpp_tensor_layer(ggml_tensor * tensor, int layer);
+    int get_linkcpp_tensor_layer(const ggml_tensor * tensor) const;
     void set_outputs(const llm_graph_params & params);
     void apply_linkcpp_stage(const llm_graph_params & params);
 
@@ -878,6 +881,10 @@ private:
 
     // env: LLAMA_GRAPH_RESULT_DEBUG
     int debug = 0;
+
+    // Exact layer ownership recorded by the architecture-neutral graph build
+    // callback. Dependency inference is only a fallback for unlabelled nodes.
+    std::unordered_map<const ggml_tensor *, int> linkcpp_tensor_layers;
 };
 
 using llm_graph_result_ptr = std::unique_ptr<llm_graph_result>;

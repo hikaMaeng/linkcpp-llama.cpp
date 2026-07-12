@@ -277,12 +277,38 @@ extern "C" {
             const struct llama_linkcpp_stage_invocation * invocation,
             void * user_data);
 
+    enum llama_linkcpp_memory_op {
+        LLAMA_LINKCPP_MEMORY_CLEAR = 1,
+        LLAMA_LINKCPP_MEMORY_SEQ_RM,
+        LLAMA_LINKCPP_MEMORY_SEQ_CP,
+        LLAMA_LINKCPP_MEMORY_SEQ_KEEP,
+        LLAMA_LINKCPP_MEMORY_SEQ_ADD,
+        LLAMA_LINKCPP_MEMORY_SEQ_DIV,
+    };
+
+    struct llama_linkcpp_memory_invocation {
+        uint32_t version;
+        uint32_t op;
+        llama_seq_id seq_id_src;
+        llama_seq_id seq_id_dst;
+        llama_pos p0;
+        llama_pos p1;
+        int32_t value;
+        uint32_t reserved;
+    };
+
+    typedef bool (*llama_linkcpp_memory_executor)(
+            const struct llama_linkcpp_memory_invocation * invocation,
+            void * user_data);
+
     struct llama_linkcpp_runtime_params {
         const char * model_path;
         int32_t layer_begin;
         int32_t layer_end;
         llama_linkcpp_stage_executor executor;
         void * executor_user_data;
+        llama_linkcpp_memory_executor memory_executor;
+        void * memory_executor_user_data;
     };
 
     enum llama_model_kv_override_type {
@@ -368,6 +394,8 @@ extern "C" {
         int32_t linkcpp_layer_end;
         llama_linkcpp_stage_executor linkcpp_stage_executor;
         void * linkcpp_stage_executor_user_data;
+        llama_linkcpp_memory_executor linkcpp_memory_executor;
+        void * linkcpp_memory_executor_user_data;
     };
 
     // linkcpp generic graph cut-set tensor descriptor. This experimental ABI

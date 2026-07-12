@@ -1192,6 +1192,17 @@ int64_t llm_graph_result::get_max_nodes() const {
     return max_nodes;
 }
 
+void llm_graph_result::set_linkcpp_tensor_layer(ggml_tensor * tensor, int layer) {
+    if (tensor && layer >= 0) {
+        linkcpp_tensor_layers[tensor] = layer;
+    }
+}
+
+int llm_graph_result::get_linkcpp_tensor_layer(const ggml_tensor * tensor) const {
+    const auto found = linkcpp_tensor_layers.find(tensor);
+    return found == linkcpp_tensor_layers.end() ? -1 : found->second;
+}
+
 void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd_raw = nullptr;
@@ -1206,6 +1217,7 @@ void llm_graph_result::reset() {
     t_linkcpp_inputs.clear();
     t_linkcpp_input_nodes.clear();
     t_linkcpp_outputs.clear();
+    linkcpp_tensor_layers.clear();
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -1377,7 +1389,10 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
         if (cached != tensor_layer.end()) {
             return cached->second;
         }
-        int layer = parse_layer(tensor);
+        int layer = get_linkcpp_tensor_layer(tensor);
+        if (layer < 0) {
+            layer = parse_layer(tensor);
+        }
         tensor_layer[tensor] = layer;
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             layer = std::max(layer, layer_of(tensor->src[j]));

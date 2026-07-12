@@ -43,6 +43,8 @@ struct linkcpp_runtime_config {
     int32_t layer_end = -1;
     llama_linkcpp_stage_executor executor = nullptr;
     void * executor_user_data = nullptr;
+    llama_linkcpp_memory_executor memory_executor = nullptr;
+    void * memory_executor_user_data = nullptr;
 };
 
 std::mutex g_linkcpp_runtime_mutex;
@@ -55,6 +57,8 @@ void linkcpp_apply_runtime_config(const std::string & path_model, llama_model_pa
         params->linkcpp_layer_end = g_linkcpp_runtime.layer_end;
         params->linkcpp_stage_executor = g_linkcpp_runtime.executor;
         params->linkcpp_stage_executor_user_data = g_linkcpp_runtime.executor_user_data;
+        params->linkcpp_memory_executor = g_linkcpp_runtime.memory_executor;
+        params->linkcpp_memory_executor_user_data = g_linkcpp_runtime.memory_executor_user_data;
     }
 }
 }
@@ -69,6 +73,8 @@ bool llama_linkcpp_runtime_configure(const llama_linkcpp_runtime_params * params
     g_linkcpp_runtime.layer_end = params->layer_end;
     g_linkcpp_runtime.executor = params->executor;
     g_linkcpp_runtime.executor_user_data = params->executor_user_data;
+    g_linkcpp_runtime.memory_executor = params->memory_executor;
+    g_linkcpp_runtime.memory_executor_user_data = params->memory_executor_user_data;
     return true;
 }
 

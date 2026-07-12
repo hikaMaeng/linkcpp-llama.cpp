@@ -1151,7 +1151,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             } else if (info.layer == LLM_TENSOR_LAYER_INPUT) {
                 linkcpp_owned = linkcpp_layer_begin == 0;
             } else if (info.layer == LLM_TENSOR_LAYER_OUTPUT) {
-                linkcpp_owned = linkcpp_layer_end == hparams.n_layer_all;
+                // Auxiliary NextN blocks are part of n_layer_all but not the
+                // normal decode graph. The stage ending at n_layer() owns the
+                // terminal tensors used by that graph.
+                linkcpp_owned = linkcpp_layer_end == (int32_t) hparams.n_layer();
             }
             partial_load = true;
         }

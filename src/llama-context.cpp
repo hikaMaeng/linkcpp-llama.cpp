@@ -331,6 +331,12 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->set_linkcpp_executor(
+                model.linkcpp_memory_executor(),
+                model.linkcpp_memory_executor_user_data(),
+                cparams.n_seq_max == 1);
+        }
     }
 
     // init backends
@@ -1541,6 +1547,7 @@ bool llama_context::linkcpp_output_get(int32_t index, void * data, size_t size) 
     const auto & tensors = gf_res_prev->get_linkcpp_outputs();
     if (index < 0 || index >= (int32_t) tensors.size() || !data
         || size != ggml_nbytes(tensors[index]) || tensors[index]->buffer == nullptr) return false;
+    ggml_backend_sched_synchronize(sched.get());
     ggml_backend_tensor_get(tensors[index], data, 0, size);
     return true;
 }
@@ -1549,6 +1556,7 @@ bool llama_context::linkcpp_terminal_get(int32_t index, void * data, size_t size
     const auto & tensors = gf_res_prev->get_linkcpp_terminals();
     if (index < 0 || index >= (int32_t) tensors.size() || !data
         || size != ggml_nbytes(tensors[index]) || tensors[index]->buffer == nullptr) return false;
+    ggml_backend_sched_synchronize(sched.get());
     ggml_backend_tensor_get(tensors[index], data, 0, size);
     return true;
 }
@@ -2622,7 +2630,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.linkcpp_layer_begin =*/ model.linkcpp_layer_begin(),
         /*.linkcpp_layer_end   =*/ model.linkcpp_layer_end(),
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(res),
         /*.res         =*/ res,
     };
 }
@@ -2656,10 +2664,11 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+llm_graph_cb llama_context::graph_get_cb(llm_graph_result * res) const {
+    return [&, res](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
+            res->set_linkcpp_tensor_layer(cur, il);
         } else {
             ggml_set_name(cur, name);
         }
@@ -4043,6 +4052,12 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+    const llama_linkcpp_memory_invocation invocation = {
+        1, LLAMA_LINKCPP_MEMORY_CLEAR, 0, 0, 0, 0, data ? 1 : 0, 0,
+    };
+    if (!mem->notify_linkcpp(invocation)) {
+        LLAMA_LOG_ERROR("%s: linkcpp memory clear forwarding failed\n", __func__);
+    }
 }
 
 bool llama_memory_seq_rm(
@@ -4054,7 +4069,21 @@ bool llama_memory_seq_rm(
         return true;
     }
 
-    return mem->seq_rm(seq_id, p0, p1);
+    if (mem->linkcpp_should_clear_full_sequence(seq_id, p0, p1)) {
+        mem->clear(true);
+        const llama_linkcpp_memory_invocation invocation = {
+            1, LLAMA_LINKCPP_MEMORY_CLEAR, 0, 0, 0, 0, 1, 0,
+        };
+        return mem->notify_linkcpp(invocation);
+    }
+
+    if (!mem->seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
+    const llama_linkcpp_memory_invocation invocation = {
+        1, LLAMA_LINKCPP_MEMORY_SEQ_RM, seq_id, 0, p0, p1, 0, 0,
+    };
+    return mem->notify_linkcpp(invocation);
 }
 
 void llama_memory_seq_cp(
@@ -4068,6 +4097,12 @@ void llama_memory_seq_cp(
     }
 
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    const llama_linkcpp_memory_invocation invocation = {
+        1, LLAMA_LINKCPP_MEMORY_SEQ_CP, seq_id_src, seq_id_dst, p0, p1, 0, 0,
+    };
+    if (!mem->notify_linkcpp(invocation)) {
+        LLAMA_LOG_ERROR("%s: linkcpp memory copy forwarding failed\n", __func__);
+    }
 }
 
 void llama_memory_seq_keep(
@@ -4078,6 +4113,12 @@ void llama_memory_seq_keep(
     }
 
     mem->seq_keep(seq_id);
+    const llama_linkcpp_memory_invocation invocation = {
+        1, LLAMA_LINKCPP_MEMORY_SEQ_KEEP, seq_id, 0, 0, 0, 0, 0,
+    };
+    if (!mem->notify_linkcpp(invocation)) {
+        LLAMA_LOG_ERROR("%s: linkcpp memory keep forwarding failed\n", __func__);
+    }
 }
 
 void llama_memory_seq_add(
@@ -4091,6 +4132,12 @@ void llama_memory_seq_add(
     }
 
     mem->seq_add(seq_id, p0, p1, delta);
+    const llama_linkcpp_memory_invocation invocation = {
+        1, LLAMA_LINKCPP_MEMORY_SEQ_ADD, seq_id, 0, p0, p1, delta, 0,
+    };
+    if (!mem->notify_linkcpp(invocation)) {
+        LLAMA_LOG_ERROR("%s: linkcpp memory add forwarding failed\n", __func__);
+    }
 }
 
 void llama_memory_seq_div(
@@ -4104,6 +4151,12 @@ void llama_memory_seq_div(
     }
 
     mem->seq_div(seq_id, p0, p1, d);
+    const llama_linkcpp_memory_invocation invocation = {
+        1, LLAMA_LINKCPP_MEMORY_SEQ_DIV, seq_id, 0, p0, p1, d, 0,
+    };
+    if (!mem->notify_linkcpp(invocation)) {
+        LLAMA_LOG_ERROR("%s: linkcpp memory divide forwarding failed\n", __func__);
+    }
 }
 
 llama_pos llama_memory_seq_pos_min(
