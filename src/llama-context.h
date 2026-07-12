@@ -145,10 +145,13 @@ struct llama_context {
 
     int32_t linkcpp_input_count() const;
     int32_t linkcpp_output_count() const;
+    int32_t linkcpp_terminal_count() const;
     bool linkcpp_input_desc(int32_t index, llama_linkcpp_tensor_desc * desc) const;
     bool linkcpp_output_desc(int32_t index, llama_linkcpp_tensor_desc * desc) const;
+    bool linkcpp_terminal_desc(int32_t index, llama_linkcpp_tensor_desc * desc) const;
     bool linkcpp_input_set(int32_t index, const void * data, size_t size);
     bool linkcpp_output_get(int32_t index, void * data, size_t size) const;
+    bool linkcpp_terminal_get(int32_t index, void * data, size_t size) const;
 
     //
     // state save/load

@@ -335,13 +335,18 @@ extern "C" {
     };
 
     // linkcpp generic graph cut-set tensor descriptor. This experimental ABI
-    // is versioned by linkcpp-stage-v2 and intentionally contains no model-
-    // architecture fields.
+    // is versioned by linkcpp-stage-v3 and intentionally contains no model-
+    // architecture fields. alias_of references an earlier tensor carrying the
+    // same storage bytes, or -1 when this descriptor owns its payload.
     struct llama_linkcpp_tensor_desc {
         int32_t  type;
         int32_t  n_dims;
         int64_t  ne[4];
+        uint64_t nb[4];
         uint64_t nbytes;
+        uint64_t view_offset;
+        int32_t  alias_of;
+        uint32_t flags;
         char     name[64];
     };
 
@@ -984,13 +989,18 @@ extern "C" {
 
     LLAMA_API int32_t llama_linkcpp_input_count (const struct llama_context * ctx);
     LLAMA_API int32_t llama_linkcpp_output_count(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_linkcpp_terminal_count(const struct llama_context * ctx);
     LLAMA_API bool llama_linkcpp_input_desc (
             const struct llama_context * ctx, int32_t index, struct llama_linkcpp_tensor_desc * desc);
     LLAMA_API bool llama_linkcpp_output_desc(
             const struct llama_context * ctx, int32_t index, struct llama_linkcpp_tensor_desc * desc);
+    LLAMA_API bool llama_linkcpp_terminal_desc(
+            const struct llama_context * ctx, int32_t index, struct llama_linkcpp_tensor_desc * desc);
     LLAMA_API bool llama_linkcpp_input_set(
             struct llama_context * ctx, int32_t index, const void * data, size_t size);
     LLAMA_API bool llama_linkcpp_output_get(
+            const struct llama_context * ctx, int32_t index, void * data, size_t size);
+    LLAMA_API bool llama_linkcpp_terminal_get(
             const struct llama_context * ctx, int32_t index, void * data, size_t size);
 
     // Set the number of threads used for decoding

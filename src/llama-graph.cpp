@@ -1229,9 +1229,15 @@ void llm_graph_result::reset() {
     gf = ggml_new_graph_custom(ctx_compute.get(), max_nodes, false);
 }
 
-void llm_graph_result::set_inputs(const llama_ubatch * ubatch, bool skip_primary_model_input) {
+void llm_graph_result::set_inputs(
+        const llama_ubatch * ubatch,
+        bool skip_primary_model_input,
+        bool skip_terminal_output_input) {
     for (auto & input : inputs) {
         if (skip_primary_model_input && input->is_primary_model_input()) {
+            continue;
+        }
+        if (skip_terminal_output_input && input->is_terminal_output_input()) {
             continue;
         }
         input->set_input(ubatch);
@@ -1291,6 +1297,23 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
     }
     GGML_ASSERT(0 <= begin && begin < end && end <= n_layer);
 
+    if (end == n_layer) {
+        std::unordered_set<ggml_tensor *> seen_terminals;
+        auto add_terminal = [&](ggml_tensor * tensor) {
+            if (tensor && seen_terminals.insert(tensor).second) {
+                t_linkcpp_terminals.push_back(tensor);
+            }
+        };
+        add_terminal(t_logits);
+        add_terminal(t_embd);
+        add_terminal(t_embd_pooled);
+        add_terminal(t_h_nextn);
+        for (const auto & item : t_sampled_logits) add_terminal(item.second);
+        for (const auto & item : t_candidates) add_terminal(item.second);
+        for (const auto & item : t_sampled) add_terminal(item.second);
+        for (const auto & item : t_sampled_probs) add_terminal(item.second);
+    }
+
     ggml_tensor * output = t_logits ? t_logits : (t_embd_pooled ? t_embd_pooled : t_embd);
     GGML_ASSERT(output != nullptr && "architecture has no graph output");
 
@@ -1336,15 +1359,15 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
         layer_of(nodes[i]);
     }
 
+    auto storage_root = [](ggml_tensor * tensor) {
+        while (tensor && tensor->view_src) tensor = tensor->view_src;
+        return tensor;
+    };
     std::unordered_map<ggml_tensor *, bool> primary_dependency;
     std::function<bool(ggml_tensor *)> depends_on_primary = [&](ggml_tensor * tensor) -> bool {
-        if (tensor == nullptr) {
-            return false;
-        }
+        if (!tensor) return false;
         auto cached = primary_dependency.find(tensor);
-        if (cached != primary_dependency.end()) {
-            return cached->second;
-        }
+        if (cached != primary_dependency.end()) return cached->second;
         bool depends = tensor == t_inp_tokens || tensor == t_inp_embd_raw || tensor == t_inp_embd;
         primary_dependency[tensor] = depends;
         for (int j = 0; j < GGML_MAX_SRC && !depends; ++j) {
@@ -1354,9 +1377,40 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
         return depends;
     };
 
+    auto is_storage_write = [](const ggml_tensor * tensor) {
+        return tensor->op == GGML_OP_CPY || tensor->op == GGML_OP_SET
+            || tensor->op == GGML_OP_SET_ROWS || tensor->op == GGML_OP_ACC;
+    };
+    auto same_storage = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a == b) return true;
+        if (!a || !b) return false;
+        if (a->buffer && a->buffer == b->buffer && a->data && b->data) {
+            const uintptr_t a0 = (uintptr_t) a->data;
+            const uintptr_t b0 = (uintptr_t) b->data;
+            const uintptr_t a1 = a0 + ggml_nbytes(a);
+            const uintptr_t b1 = b0 + ggml_nbytes(b);
+            if (a0 < b1 && b0 < a1) return true;
+        }
+        return a->type == b->type
+            && ggml_are_same_shape(a, b)
+            && strlen(ggml_get_name(a)) > 0
+            && strcmp(ggml_get_name(a), ggml_get_name(b)) == 0;
+    };
+
     auto cut_at = [&](int boundary_layer) {
         std::vector<ggml_tensor *> cut;
         std::unordered_set<ggml_tensor *> seen;
+        std::vector<ggml_tensor *> prefix_written_storage;
+        for (int i = 0; i < n_nodes; ++i) {
+            const int layer = layer_of(nodes[i]);
+            if (0 <= layer && layer < boundary_layer && is_storage_write(nodes[i])) {
+                ggml_tensor * root = storage_root(nodes[i]);
+                if (std::none_of(prefix_written_storage.begin(), prefix_written_storage.end(),
+                                 [&](ggml_tensor * other) { return same_storage(root, other); })) {
+                    prefix_written_storage.push_back(root);
+                }
+            }
+        }
         for (int i = 0; i < n_nodes; ++i) {
             if (layer_of(nodes[i]) < boundary_layer) {
                 continue;
@@ -1364,9 +1418,14 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
             for (int j = 0; j < GGML_MAX_SRC; ++j) {
                 ggml_tensor * src = nodes[i]->src[j];
                 auto source_it = node_index.find(src);
+                const bool written_state = std::any_of(
+                    prefix_written_storage.begin(), prefix_written_storage.end(),
+                    [&](ggml_tensor * written) { return same_storage(storage_root(src), written); });
                 if (source_it != node_index.end()
                     && layer_of(src) < boundary_layer
-                    && (layer_of(src) >= 0 || depends_on_primary(src))
+                    && (layer_of(src) >= 0
+                        || depends_on_primary(src)
+                        || written_state)
                     && seen.insert(src).second) {
                     cut.push_back(src);
                 }

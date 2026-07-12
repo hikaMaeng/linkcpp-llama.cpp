@@ -96,6 +96,7 @@ public:
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
     virtual bool is_primary_model_input() const { return false; }
+    virtual bool is_terminal_output_input() const { return false; }
 
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
@@ -216,6 +217,8 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
+    bool is_terminal_output_input() const override { return true; }
+
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * out_ids; // I32 [n_outputs]
@@ -233,6 +236,8 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
+    bool is_terminal_output_input() const override { return true; }
+
     ggml_tensor * mean; // F32 [n_batch, n_batch]
 
     const llama_cparams cparams;
@@ -244,6 +249,8 @@ public:
     virtual ~llm_graph_input_cls() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+
+    bool is_terminal_output_input() const override { return true; }
 
     ggml_tensor * cls; // I32 [n_batch]
 
@@ -646,6 +653,7 @@ public:
     virtual ~llm_graph_input_sampling() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    bool is_terminal_output_input() const override { return true; }
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -803,6 +811,7 @@ public:
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
     const std::vector<ggml_tensor *> & get_linkcpp_inputs() const { return t_linkcpp_inputs; }
     const std::vector<ggml_tensor *> & get_linkcpp_outputs() const { return t_linkcpp_outputs; }
+    const std::vector<ggml_tensor *> & get_linkcpp_terminals() const { return t_linkcpp_terminals; }
 
     ggml_cgraph  * get_gf()  const { return gf; }
     ggml_context * get_ctx() const { return ctx_compute.get(); }
@@ -811,7 +820,10 @@ public:
 
     void reset();
 
-    void set_inputs(const llama_ubatch * ubatch, bool skip_primary_model_input = false);
+    void set_inputs(
+        const llama_ubatch * ubatch,
+        bool skip_primary_model_input = false,
+        bool skip_terminal_output_input = false);
     bool set_linkcpp_inputs(const std::vector<std::vector<uint8_t>> & payloads);
     void set_outputs(const llm_graph_params & params);
     void apply_linkcpp_stage(const llm_graph_params & params);
@@ -840,6 +852,7 @@ public:
     std::vector<ggml_tensor *> t_linkcpp_inputs;
     std::vector<ggml_tensor *> t_linkcpp_input_nodes;
     std::vector<ggml_tensor *> t_linkcpp_outputs;
+    std::vector<ggml_tensor *> t_linkcpp_terminals;
 
     std::map<llama_seq_id, ggml_tensor *> t_sampled_logits;
     std::map<llama_seq_id, ggml_tensor *> t_candidates;
