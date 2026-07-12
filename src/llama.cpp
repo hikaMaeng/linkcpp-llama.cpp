@@ -45,6 +45,8 @@ struct linkcpp_runtime_config {
     void * executor_user_data = nullptr;
     llama_linkcpp_memory_executor memory_executor = nullptr;
     void * memory_executor_user_data = nullptr;
+    llama_linkcpp_state_executor state_executor = nullptr;
+    void * state_executor_user_data = nullptr;
 };
 
 std::mutex g_linkcpp_runtime_mutex;
@@ -59,6 +61,8 @@ void linkcpp_apply_runtime_config(const std::string & path_model, llama_model_pa
         params->linkcpp_stage_executor_user_data = g_linkcpp_runtime.executor_user_data;
         params->linkcpp_memory_executor = g_linkcpp_runtime.memory_executor;
         params->linkcpp_memory_executor_user_data = g_linkcpp_runtime.memory_executor_user_data;
+        params->linkcpp_state_executor = g_linkcpp_runtime.state_executor;
+        params->linkcpp_state_executor_user_data = g_linkcpp_runtime.state_executor_user_data;
     }
 }
 }
@@ -75,6 +79,8 @@ bool llama_linkcpp_runtime_configure(const llama_linkcpp_runtime_params * params
     g_linkcpp_runtime.executor_user_data = params->executor_user_data;
     g_linkcpp_runtime.memory_executor = params->memory_executor;
     g_linkcpp_runtime.memory_executor_user_data = params->memory_executor_user_data;
+    g_linkcpp_runtime.state_executor = params->state_executor;
+    g_linkcpp_runtime.state_executor_user_data = params->state_executor_user_data;
     return true;
 }
 

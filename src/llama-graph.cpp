@@ -1368,18 +1368,27 @@ void llm_graph_result::apply_linkcpp_stage(const llm_graph_params & params) {
     }
     std::unordered_map<ggml_tensor *, int> tensor_layer;
     auto parse_layer = [](const ggml_tensor * tensor) {
-        const char * marker = strstr(ggml_get_name(tensor), "blk.");
-        if (marker == nullptr) {
+        const char * name = ggml_get_name(tensor);
+        const char * marker = strstr(name, "blk.");
+        if (marker != nullptr) {
+            marker += 4;
+        } else if (strncmp(name, "cache_", 6) == 0
+                && strchr("kvrs", name[6]) != nullptr
+                && name[7] == '_' && name[8] == 'l') {
+            // KV and recurrent state storage is created outside model graph
+            // callbacks, but llama.cpp names it with the owning layer. This
+            // provenance keeps zero/copy/write side effects in the same stage.
+            marker = name + 9;
+        } else {
             return -1;
         }
-        marker += 4;
         int layer = 0;
         bool has_digit = false;
         while (*marker >= '0' && *marker <= '9') {
             has_digit = true;
             layer = layer * 10 + (*marker++ - '0');
         }
-        return has_digit && *marker == '.' ? layer : -1;
+        return has_digit && (*marker == '.' || *marker == '\0') ? layer : -1;
     };
     std::function<int(ggml_tensor *)> layer_of = [&](ggml_tensor * tensor) -> int {
         if (tensor == nullptr) {

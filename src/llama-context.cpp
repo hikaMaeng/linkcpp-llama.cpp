@@ -3129,13 +3129,46 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
+static constexpr uint32_t linkcpp_seq_state_magic = 0x3153514c; // LQS1
+
+struct linkcpp_seq_state_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t local_size;
+    uint64_t remote_size;
+};
+
+static_assert(sizeof(linkcpp_seq_state_header) == 32, "linkcpp sequence state header ABI");
+
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
     try {
         io.write(&io_magic, sizeof(io_magic));
         io.write(&seq_id, sizeof(seq_id));
-
-        return state_seq_write_data(io, seq_id, flags);
+        const size_t local_size = state_seq_write_data(io, seq_id, flags);
+        auto executor = model.linkcpp_state_executor();
+        if (!executor) {
+            return local_size;
+        }
+        if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+            LLAMA_LOG_ERROR("%s: distributed on-device state snapshots are unsupported\n", __func__);
+            return 0;
+        }
+        llama_linkcpp_state_invocation invocation = {
+            1, LLAMA_LINKCPP_STATE_SEQ_GET_SIZE, this, seq_id, flags, 0,
+            nullptr, 0, nullptr, 0, 0,
+        };
+        if (!executor(&invocation, model.linkcpp_state_executor_user_data())) {
+            return 0;
+        }
+        if (local_size > std::numeric_limits<size_t>::max() - sizeof(linkcpp_seq_state_header)
+            || invocation.result_size > std::numeric_limits<size_t>::max()
+                - sizeof(linkcpp_seq_state_header) - local_size) {
+            return 0;
+        }
+        return sizeof(linkcpp_seq_state_header) + local_size + invocation.result_size;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error getting state size: %s\n", __func__, err.what());
         return 0;
@@ -3143,6 +3176,41 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    auto executor = model.linkcpp_state_executor();
+    if (executor) {
+        if (!dst || size < sizeof(linkcpp_seq_state_header)
+            || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) return 0;
+        llama_io_write_dummy dummy(false);
+        try {
+            dummy.write(&io_magic, sizeof(io_magic));
+            dummy.write(&seq_id, sizeof(seq_id));
+            const size_t local_size = state_seq_write_data(dummy, seq_id, flags);
+            if (local_size > size - sizeof(linkcpp_seq_state_header)) return 0;
+            const size_t remote_capacity = size - sizeof(linkcpp_seq_state_header) - local_size;
+            llama_linkcpp_state_invocation invocation = {
+                1, LLAMA_LINKCPP_STATE_SEQ_GET_DATA, this, seq_id, flags, 0,
+                nullptr, 0,
+                dst + sizeof(linkcpp_seq_state_header) + local_size,
+                remote_capacity, 0,
+            };
+            if (!executor(&invocation, model.linkcpp_state_executor_user_data())
+                || invocation.result_size > remote_capacity) return 0;
+            llama_io_write_host local_io(dst + sizeof(linkcpp_seq_state_header), local_size);
+            local_io.write(&io_magic, sizeof(io_magic));
+            local_io.write(&seq_id, sizeof(seq_id));
+            if (state_seq_write_data(local_io, seq_id, flags) != local_size) return 0;
+            const linkcpp_seq_state_header header = {
+                linkcpp_seq_state_magic, 1, flags, 0,
+                (uint64_t) local_size, (uint64_t) invocation.result_size,
+            };
+            memcpy(dst, &header, sizeof(header));
+            return sizeof(header) + local_size + invocation.result_size;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: error saving distributed state: %s\n", __func__, err.what());
+            return 0;
+        }
+    }
+
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
@@ -3162,6 +3230,40 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    auto executor = model.linkcpp_state_executor();
+    if (executor) {
+        if (!src || size < sizeof(linkcpp_seq_state_header)
+            || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) return 0;
+        linkcpp_seq_state_header header{};
+        memcpy(&header, src, sizeof(header));
+        if (header.magic != linkcpp_seq_state_magic || header.version != 1
+            || header.flags != flags || header.reserved
+            || header.local_size > SIZE_MAX || header.remote_size > SIZE_MAX
+            || header.local_size > size - sizeof(header)
+            || header.remote_size != size - sizeof(header) - (size_t) header.local_size) return 0;
+        const auto * local = src + sizeof(header);
+        const auto * remote = local + (size_t) header.local_size;
+        try {
+            llama_io_read_host local_io(local, (size_t) header.local_size);
+            uint32_t magic_read = 0;
+            local_io.read(&magic_read, sizeof(magic_read));
+            if (io_magic != magic_read) return 0;
+            llama_seq_id seq_id_read = -1;
+            local_io.read(&seq_id_read, sizeof(seq_id_read));
+            if (state_seq_read_data(local_io, seq_id, flags) != (size_t) header.local_size) return 0;
+            llama_linkcpp_state_invocation invocation = {
+                1, LLAMA_LINKCPP_STATE_SEQ_SET_DATA, this, seq_id, flags, 0,
+                remote, (size_t) header.remote_size, nullptr, 0, 0,
+            };
+            if (!executor(&invocation, model.linkcpp_state_executor_user_data())
+                || invocation.result_size != (size_t) header.remote_size) return 0;
+            return size;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: error loading distributed state: %s\n", __func__, err.what());
+            return 0;
+        }
+    }
+
     std::unique_ptr<llama_io_read_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         // create a temporary io to read the magic and the src seq_id

@@ -301,6 +301,32 @@ extern "C" {
             const struct llama_linkcpp_memory_invocation * invocation,
             void * user_data);
 
+    enum llama_linkcpp_state_op {
+        LLAMA_LINKCPP_STATE_SEQ_GET_SIZE = 1,
+        LLAMA_LINKCPP_STATE_SEQ_GET_DATA,
+        LLAMA_LINKCPP_STATE_SEQ_SET_DATA,
+    };
+
+    // Opaque per-sequence state transport. The adapter never interprets the
+    // state bytes produced by llama.cpp memory implementations.
+    struct llama_linkcpp_state_invocation {
+        uint32_t version;
+        uint32_t op;
+        struct llama_context * ctx;
+        llama_seq_id seq_id;
+        uint32_t flags;
+        uint32_t reserved;
+        const uint8_t * input;
+        size_t input_size;
+        uint8_t * output;
+        size_t output_capacity;
+        size_t result_size;
+    };
+
+    typedef bool (*llama_linkcpp_state_executor)(
+            struct llama_linkcpp_state_invocation * invocation,
+            void * user_data);
+
     struct llama_linkcpp_runtime_params {
         const char * model_path;
         int32_t layer_begin;
@@ -309,6 +335,8 @@ extern "C" {
         void * executor_user_data;
         llama_linkcpp_memory_executor memory_executor;
         void * memory_executor_user_data;
+        llama_linkcpp_state_executor state_executor;
+        void * state_executor_user_data;
     };
 
     enum llama_model_kv_override_type {
@@ -396,6 +424,8 @@ extern "C" {
         void * linkcpp_stage_executor_user_data;
         llama_linkcpp_memory_executor linkcpp_memory_executor;
         void * linkcpp_memory_executor_user_data;
+        llama_linkcpp_state_executor linkcpp_state_executor;
+        void * linkcpp_state_executor_user_data;
     };
 
     // linkcpp generic graph cut-set tensor descriptor. This experimental ABI

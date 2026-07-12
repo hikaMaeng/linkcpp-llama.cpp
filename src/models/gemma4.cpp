@@ -164,6 +164,10 @@ public:
         return true;
     }
 
+    bool is_terminal_output_input() const override {
+        return true;
+    }
+
     ggml_tensor * logits_bias = nullptr; // F32 [n_vocab]
 
     std::vector<float> arr;

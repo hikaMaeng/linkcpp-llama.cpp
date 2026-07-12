@@ -652,6 +652,8 @@ struct llama_model {
     void * linkcpp_stage_executor_user_data() const { return params.linkcpp_stage_executor_user_data; }
     llama_linkcpp_memory_executor linkcpp_memory_executor() const { return params.linkcpp_memory_executor; }
     void * linkcpp_memory_executor_user_data() const { return params.linkcpp_memory_executor_user_data; }
+    llama_linkcpp_state_executor linkcpp_state_executor() const { return params.linkcpp_state_executor; }
+    void * linkcpp_state_executor_user_data() const { return params.linkcpp_state_executor_user_data; }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
