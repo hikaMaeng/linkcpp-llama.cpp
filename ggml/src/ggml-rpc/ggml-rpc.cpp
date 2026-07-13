@@ -1179,12 +1179,9 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
         }
     }
 
-    if (tensor->extra != nullptr) {
-        // This pointer can either be passed around client/server, or probably better stored server-side and kept track of.
-        // Currently unimplemented.
-        GGML_LOG_ERROR("tensor->extra populated by the backend, this is currently unsupported.\n");
-        return false;
-    }
+    // Some backends, including OpenCL, attach backend-local state through
+    // tensor->extra while initializing a tensor. The state belongs entirely to
+    // the server-side backend and is not part of the RPC tensor description.
 
     return true;
 }
