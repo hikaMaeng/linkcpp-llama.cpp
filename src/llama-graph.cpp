@@ -22,6 +22,36 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <cstdint>
+
+// ---- linkcpp MoE expert dispatch hook (private fork) ------------------------
+// See docs/design/moe-expert-sharding.md. For the flagged layer, build_moe_ffn
+// hands the routed-expert FFN to this callback instead of computing it locally.
+static llama_linkcpp_moe_dispatch_t g_linkcpp_moe_dispatch       = nullptr;
+static void *                       g_linkcpp_moe_dispatch_ud    = nullptr;
+static int32_t                      g_linkcpp_moe_dispatch_layer = -1;
+
+extern "C" void llama_linkcpp_set_moe_dispatch(
+        llama_linkcpp_moe_dispatch_t fn, void * user_data, int32_t layer) {
+    g_linkcpp_moe_dispatch       = fn;
+    g_linkcpp_moe_dispatch_ud    = user_data;
+    g_linkcpp_moe_dispatch_layer = layer;
+}
+
+// ggml custom op: fills dst [n_embd, n_expert_used, n_tokens] from
+// src0 = cur [n_embd, 1, n_tokens] and src1 = sel [n_expert_used, n_tokens].
+static void linkcpp_moe_dispatch_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    if (ith != 0) return;
+    (void) nth;
+    const int32_t       il = (int32_t) (intptr_t) ud;
+    const ggml_tensor * a  = dst->src[0];
+    const ggml_tensor * b  = dst->src[1];
+    if (g_linkcpp_moe_dispatch) {
+        g_linkcpp_moe_dispatch(il, (int32_t) dst->ne[0], (int32_t) dst->ne[1], (int32_t) dst->ne[2],
+                               (const float *) a->data, (const int32_t *) b->data,
+                               (float *) dst->data, g_linkcpp_moe_dispatch_ud);
+    }
+}
 
 // dedup helpers
 
@@ -2274,6 +2304,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * up = nullptr;
     ggml_tensor * experts = nullptr;
 
+  if (g_linkcpp_moe_dispatch && il == g_linkcpp_moe_dispatch_layer) {
+    // Relocate this layer's routed-expert FFN to the dispatch callback. The router
+    // (selected_experts, weights) stays authoritative; only the mul_mat_id block moves.
+    ggml_tensor * dargs[2] = { ggml_cont(ctx0, cur), selected_experts };
+    experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_expert_used, n_tokens, 1,
+                             dargs, 2, linkcpp_moe_dispatch_op, 1, (void *) (intptr_t) il);
+    cb(experts, "ffn_moe_down", il);
+  } else {
     if (gate_up_exps) {
         // merged gate_up path: one mul_mat_id, then split into gate and up views
         ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts, up_exps_s); // [n_ff*2, n_expert_used, n_tokens]
@@ -2408,6 +2446,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
         cb(experts, "ffn_moe_down_biased", il);
     }
+  } // end linkcpp moe dispatch branch
 
     if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
