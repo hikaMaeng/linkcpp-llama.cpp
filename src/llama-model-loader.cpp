@@ -1052,6 +1052,32 @@ static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hpara
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    // Whether this linkcpp stage owns the tensor's layer window. A mini-GGUF
+    // only carries owned tensors; non-owned ones are physically absent, so we
+    // synthesize metadata for them (see below) instead of requiring file data.
+    auto linkcpp_stage_owns = [&](const LLM_TN_IMPL & tn_, int flags_) -> bool {
+        if (!(linkcpp_layer_begin >= 0 && linkcpp_layer_end >= linkcpp_layer_begin)) {
+            return true;
+        }
+        llm_tensor tn_tensor = tn_.tensor;
+        if (tn_.tensor == LLM_TENSOR_TOKEN_EMBD && (flags_ & TENSOR_DUPLICATED)) {
+            tn_tensor = LLM_TENSOR_OUTPUT;
+        }
+        llm_tensor_info info;
+        try {
+            info = llm_tensor_info_for(tn_tensor);
+        } catch (const std::out_of_range &) {
+            return true;
+        }
+        if (info.layer == LLM_TENSOR_LAYER_REPEATING) {
+            return linkcpp_layer_begin <= tn_.bid && tn_.bid < linkcpp_layer_end;
+        } else if (info.layer == LLM_TENSOR_LAYER_INPUT) {
+            return linkcpp_layer_begin == 0;
+        } else if (info.layer == LLM_TENSOR_LAYER_OUTPUT) {
+            return linkcpp_layer_end == (int32_t) hparams.n_layer();
+        }
+        return true;
+    };
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
@@ -1059,7 +1085,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             int max_n_tensors = n_tensors;
             max_n_tensors += 1;                   // duplicated output tensor
             max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
-            if (files.empty()) {
+            if (files.empty() || (linkcpp_layer_begin >= 0 && linkcpp_layer_end >= linkcpp_layer_begin)) {
+                // A linkcpp mini-GGUF only carries this stage's window, yet the
+                // full graph is still built (and pruned): metadata tensors are
+                // synthesized for every non-owned tensor, so reserve full slack.
                 max_n_tensors += hparams.n_layer()*256; // this should be well above what any model actually uses
             }
             const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
@@ -1274,6 +1303,42 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
         return ret;
+    }
+
+    // linkcpp mini-GGUF: a tensor outside this stage's window is absent from
+    // the partial file. The full graph is still built and pruned before
+    // scheduling, so synthesize a metadata-only tensor (same as the no-file
+    // path above). It is skipped at load time (get_weight == nullptr) and never
+    // occupies an accelerator/host buffer, so it costs only a ggml_tensor stub.
+    if (get_weight(tn.str().c_str()) == nullptr && !linkcpp_stage_owns(tn, flags)) {
+        if (flags & TENSOR_NOT_REQUIRED) {
+            for (size_t dim = 0; dim < ne.size(); dim++) {
+                if (ne.begin()[dim] <= 0) {
+                    return nullptr;
+                }
+            }
+        }
+        const ggml_type type = GGML_TYPE_F32;
+        ggml_tensor t_stub;
+        memset(&t_stub, 0, sizeof(ggml_tensor));
+        t_stub.type = type;
+        for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
+            t_stub.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            GGML_ASSERT(t_stub.ne[dim] >= 1);
+            t_stub.nb[dim] = dim == 0 ? ggml_type_size(type) : t_stub.ne[dim-1]*t_stub.nb[dim-1];
+            GGML_ASSERT(t_stub.nb[dim] >= 1);
+        }
+        ggml_set_name(&t_stub, tn.str().c_str());
+
+        ggml_backend_buffer_type_t stub_buft = buft_for_tensor(&t_stub);
+        GGML_ASSERT(stub_buft != nullptr);
+        ggml_context * stub_ctx = ctx_for_buft(stub_buft);
+        ggml_tensor * stub = ggml_dup_tensor(stub_ctx, &t_stub);
+        ggml_set_name(stub, tn.str().c_str());
+        // Intentionally not counting n_created: the mini-GGUF's n_tensors only
+        // covers the owned window; synthesized stubs must not inflate the count
+        // (done_getting_tensors would otherwise report "too many tensors").
+        return stub;
     }
 
     ggml_tensor * t_meta = get_tensor_meta(tn.str().c_str());
