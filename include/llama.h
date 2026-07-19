@@ -277,6 +277,19 @@ extern "C" {
             const struct llama_linkcpp_stage_invocation * invocation,
             void * user_data);
 
+    // linkcpp MoE expert dispatch (private fork): for the flagged layer, the routed
+    // expert FFN is handed to `fn` instead of being computed locally, so experts can
+    // live on other nodes. The router stays authoritative; only the mul_mat_id expert
+    // block is relocated. `fn` fills experts_out [n_embd, n_expert_used, n_tokens] from
+    // cur [n_embd, n_tokens] and sel [n_expert_used, n_tokens]. layer=-1 disables.
+    // See docs/design/moe-expert-sharding.md.
+    typedef bool (*llama_linkcpp_moe_dispatch_t)(
+            int32_t il, int32_t n_embd, int32_t n_expert_used, int32_t n_tokens,
+            const float * cur, const int32_t * sel, float * experts_out, void * user_data);
+
+    LLAMA_API void llama_linkcpp_set_moe_dispatch(
+            llama_linkcpp_moe_dispatch_t fn, void * user_data, int32_t layer);
+
     enum llama_linkcpp_memory_op {
         LLAMA_LINKCPP_MEMORY_CLEAR = 1,
         LLAMA_LINKCPP_MEMORY_SEQ_RM,
