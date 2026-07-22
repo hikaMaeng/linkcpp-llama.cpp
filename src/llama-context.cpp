@@ -1383,14 +1383,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                         && desc.type == (int32_t) tensor->type
                         && desc.n_dims == ggml_n_dims(tensor)
                         && desc.nbytes == ggml_nbytes(tensor)
-                        && memcmp(desc.ne, tensor->ne, sizeof(desc.ne)) == 0
-                        && memcmp(desc.nb, tensor->nb, sizeof(desc.nb)) == 0
+                        && memcmp(desc.ne, tensor->ne,
+                                  sizeof(desc.ne[0]) * (size_t) desc.n_dims) == 0
+                        && memcmp(desc.nb, tensor->nb,
+                                  sizeof(desc.nb[0]) * (size_t) desc.n_dims) == 0
                         && strcmp(desc.name, ggml_get_name(tensor)) == 0) {
                         found = i;
                         break;
                     }
                 }
                 if (found == linkcpp_input_payloads.size()) {
+                    LLAMA_LOG_ERROR(
+                            "%s: unmatched linkcpp stage input: name=%s type=%d dims=%d bytes=%zu "
+                            "ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu]\n",
+                            __func__, ggml_get_name(tensor), (int) tensor->type, ggml_n_dims(tensor),
+                            ggml_nbytes(tensor),
+                            (long long) tensor->ne[0], (long long) tensor->ne[1],
+                            (long long) tensor->ne[2], (long long) tensor->ne[3],
+                            tensor->nb[0], tensor->nb[1], tensor->nb[2], tensor->nb[3]);
                     ordered_payloads.clear();
                     break;
                 }
