@@ -1082,6 +1082,26 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return it->second.get();
     };
 
+    auto ctx_for_unowned = [&]() -> ggml_context * {
+        if (!linkcpp_unowned_ctx) {
+            int max_n_tensors = n_tensors;
+            max_n_tensors += 1;
+            max_n_tensors += hparams.n_layer()*2;
+            const size_t ctx_size = ggml_tensor_overhead()*max_n_tensors;
+            ggml_init_params params = {
+                /*.mem_size   =*/ ctx_size,
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            linkcpp_unowned_ctx.reset(ggml_init(params));
+            if (!linkcpp_unowned_ctx) {
+                throw std::runtime_error("failed to create linkcpp unowned tensor context");
+            }
+        }
+        return linkcpp_unowned_ctx.get();
+    };
+
+    bool linkcpp_owned_tensor = true;
     auto buft_for_tensor = [&](ggml_tensor * t_meta) -> ggml_backend_buffer_type_t {
         if (!t_meta) {
             if (flags & TENSOR_NOT_REQUIRED) {
@@ -1157,6 +1177,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 linkcpp_owned = linkcpp_layer_end == (int32_t) hparams.n_layer();
             }
             partial_load = true;
+        }
+        linkcpp_owned_tensor = linkcpp_owned;
+        if (!linkcpp_owned
+                && linkcpp_unowned_tensor_names.insert(tn.str()).second) {
+            size_data -= ggml_nbytes(t_meta);
         }
 
         // select the buffer type for this tensor
@@ -1270,7 +1295,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
         GGML_ASSERT(buft != nullptr);
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = linkcpp_owned_tensor ? ctx_for_buft(buft) : ctx_for_unowned();
         ggml_tensor * ret = ggml_dup_tensor(ctx, &t_meta);
         ggml_set_name(ret, tn.str().c_str());
         return ret;
@@ -1281,7 +1306,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (buft == nullptr) {
         return nullptr; // return type is ggml_tensor *
     }
-    ggml_context * ctx = ctx_for_buft(buft);
+    ggml_context * ctx = linkcpp_owned_tensor ? ctx_for_buft(buft) : ctx_for_unowned();
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {

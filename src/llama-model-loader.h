@@ -14,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 using llama_buf_map = std::unordered_map<uint32_t, ggml_backend_buffer_t>;
 
@@ -114,6 +115,13 @@ struct llama_model_loader {
     };
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    // Partial stages need complete tensor metadata to build the architecture
+    // graph, but tensors outside the owned layer window are pruned before
+    // scheduling. Keep those metadata tensors in a zero-allocation context so
+    // --no-mmap can still provide pinned CUDA_Host buffers for owned CPU MoE
+    // weights without allocating or reading the rest of the model.
+    ggml_context_ptr linkcpp_unowned_ctx;
+    std::unordered_set<std::string> linkcpp_unowned_tensor_names;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;

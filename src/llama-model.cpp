@@ -1492,6 +1492,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
         }
     }
+    if (ml.linkcpp_unowned_ctx) {
+        for (auto * cur = ggml_get_first_tensor(ml.linkcpp_unowned_ctx.get()); cur != NULL;
+                cur = ggml_get_next_tensor(ml.linkcpp_unowned_ctx.get(), cur)) {
+            tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+        }
+    }
 
     // A stage references sparse windows inside a shared GGUF.  Mapping is
     // still required for the selected tensors, but readahead of every shard
@@ -1588,6 +1594,34 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
         ctx_buf_maps.emplace_back(ctx, buf_map);
+    }
+
+    if (ml.linkcpp_unowned_ctx && ggml_get_first_tensor(ml.linkcpp_unowned_ctx.get()) != nullptr) {
+        auto * buft = ggml_backend_cpu_buffer_type();
+        // Preserve the scheduler-visible placement of the original partial
+        // loader: non-owned weights used to live in the CUDA host buffer.
+        // The dummy allocation stays zero bytes, but presenting the same
+        // buffer type avoids changing graph backend selection.
+        for (const auto & device : devices) {
+            auto * host_buft = ggml_backend_dev_host_buffer_type(device.dev);
+            if (host_buft != nullptr) {
+                buft = host_buft;
+                break;
+            }
+        }
+        ggml_backend_buffer_t raw_buf = ggml_backend_buft_alloc_buffer(buft, 0);
+        if (raw_buf == nullptr) {
+            throw std::runtime_error("unable to allocate linkcpp unowned dummy buffer");
+        }
+        ggml_backend_buffer_ptr buf(raw_buf);
+        for (ggml_tensor * t = ggml_get_first_tensor(ml.linkcpp_unowned_ctx.get());
+                t != nullptr; t = ggml_get_next_tensor(ml.linkcpp_unowned_ctx.get(), t)) {
+            t->buffer = buf.get();
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        bufs.emplace_back(std::move(buf));
+        pimpl->ctxs_bufs.emplace_back(std::move(ml.linkcpp_unowned_ctx), std::move(bufs));
     }
 
     if (llama_supports_gpu_offload()) {
