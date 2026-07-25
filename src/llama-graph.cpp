@@ -174,7 +174,11 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->pos && pos) {
+    // A partial Linkcpp stage can contain only recurrent/GDN layers. In that
+    // case the position input object still exists, but graph pruning leaves
+    // its tensor unallocated. Do not write to an input that is not part of the
+    // allocated stage graph.
+    if (ubatch->pos && pos && pos->buffer) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         if (ubatch->token && n_pos_per_embd == 4) {
