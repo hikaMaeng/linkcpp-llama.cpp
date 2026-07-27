@@ -2021,6 +2021,27 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     llama_memory_i * res;
 
+    const int32_t linkcpp_kv_begin = linkcpp_layer_begin();
+    const int32_t linkcpp_kv_end   = linkcpp_layer_end();
+    const bool linkcpp_kv_scoped =
+        params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+        linkcpp_kv_begin >= 0 &&
+        linkcpp_kv_end > linkcpp_kv_begin &&
+        linkcpp_kv_end <= (int32_t) hparams.n_layer();
+
+    auto linkcpp_scope_filter = [&](llama_memory_i::layer_filter_cb filter) {
+        if (!linkcpp_kv_scoped) {
+            return filter;
+        }
+
+        return llama_memory_i::layer_filter_cb(
+            [filter = std::move(filter), linkcpp_kv_begin, linkcpp_kv_end](int32_t il) {
+                return il >= linkcpp_kv_begin &&
+                    il < linkcpp_kv_end &&
+                    (!filter || filter(il));
+            });
+    };
+
     switch (arch) {
         // Models that need specific instantiation should be handled in the
         // switch statement
@@ -2169,6 +2190,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         } else {
                             filter = [&](uint32_t il) { return il <  hparams.n_layer(); };
                         }
+                    }
+
+                    filter = linkcpp_scope_filter(std::move(filter));
+                    if (linkcpp_kv_scoped) {
+                        LLAMA_LOG_INFO(
+                            "%s: linkcpp layer-local KV enabled: layers [%d, %d) of %u\n",
+                            __func__,
+                            linkcpp_kv_begin,
+                            linkcpp_kv_end,
+                            hparams.n_layer());
                     }
 
                     if (arch == LLM_ARCH_DEEPSEEK4) {

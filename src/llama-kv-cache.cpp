@@ -122,6 +122,7 @@ llama_kv_cache::llama_kv_cache(
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+    ggml_context_ptr filtered_ctx;
 
     // create a context for each buffer type
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
@@ -144,6 +145,20 @@ llama_kv_cache::llama_kv_cache(
         }
 
         return it->second.get();
+    };
+
+    auto ctx_for_filtered = [&]() -> ggml_context * {
+        if (!filtered_ctx) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+
+            filtered_ctx.reset(ggml_init(params));
+        }
+
+        return filtered_ctx.get();
     };
 
     GGML_ASSERT(n_stream == 1 || n_stream == n_seq_max);
@@ -183,7 +198,47 @@ llama_kv_cache::llama_kv_cache(
         }
 
         if (filter && !filter(il)) {
-            LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
+            const bool linkcpp_filtered =
+                model.linkcpp_layer_begin() >= 0 &&
+                model.linkcpp_layer_end() > model.linkcpp_layer_begin() &&
+                (il < (uint32_t) model.linkcpp_layer_begin() ||
+                 il >= (uint32_t) model.linkcpp_layer_end());
+
+            if (!linkcpp_filtered) {
+                LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
+                continue;
+            }
+
+            ggml_context * ctx = ctx_for_filtered();
+            if (!ctx) {
+                throw std::runtime_error("failed to create filtered KV metadata context");
+            }
+
+            const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+            const uint32_t n_embd_v_gqa = !v_trans
+                ? hparams.n_embd_v_gqa(il)
+                : hparams.n_embd_v_gqa_max();
+            const bool has_v = !is_mla;
+
+            ggml_tensor * k = ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream);
+            ggml_tensor * v = has_v
+                ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream)
+                : nullptr;
+            ggml_format_name(k, "cache_k_l%d", il);
+            has_v && ggml_format_name(v, "cache_v_l%d", il);
+
+            std::vector<ggml_tensor *> k_stream;
+            std::vector<ggml_tensor *> v_stream;
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                k_stream.push_back(ggml_view_2d(
+                    ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]));
+                v_stream.push_back(has_v ? ggml_view_2d(
+                    ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            }
+
+            filtered_layers.emplace(
+                il, kv_layer { il, k, v, std::move(k_stream), std::move(v_stream) });
+            LLAMA_LOG_DEBUG("%s: layer %3d: filtered with zero-byte metadata\n", __func__, il);
             continue;
         }
 
@@ -285,6 +340,25 @@ llama_kv_cache::llama_kv_cache(
 
             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
         }
+    }
+
+    if (filtered_ctx) {
+        ggml_backend_buffer_ptr buf {
+            ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 0)
+        };
+        if (!buf) {
+            throw std::runtime_error("failed to allocate filtered KV metadata buffer");
+        }
+        for (ggml_tensor * tensor = ggml_get_first_tensor(filtered_ctx.get());
+             tensor != nullptr;
+             tensor = ggml_get_next_tensor(filtered_ctx.get(), tensor)) {
+            tensor->buffer = buf.get();
+        }
+        LLAMA_LOG_INFO(
+            "%s: linkcpp filtered KV metadata = %zu layers, 0 bytes\n",
+            __func__,
+            filtered_layers.size());
+        ctxs_bufs.emplace_back(std::move(filtered_ctx), std::move(buf));
     }
 
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
@@ -1223,6 +1297,15 @@ ggml_type llama_kv_cache::type_v() const {
     return layers[0].v->type;
 }
 
+const llama_kv_cache::kv_layer & llama_kv_cache::layer_for_graph(int32_t il) const {
+    const auto found = map_layer_ids.find(il);
+    if (found != map_layer_ids.end()) {
+        return layers[found->second];
+    }
+
+    return filtered_layers.at(il);
+}
+
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     std::vector<uint32_t> res;
     res.reserve(layers.size());
@@ -1235,9 +1318,7 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
 }
 
 ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
-    const int32_t ikv = map_layer_ids.at(il);
-
-    return layers[ikv].k;
+    return layer_for_graph(il).k;
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -1257,9 +1338,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
-    const int32_t ikv = map_layer_ids.at(il);
-
-    auto * k = layers[ikv].k;
+    auto * k = layer_for_graph(il).k;
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
@@ -1277,9 +1356,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
-    const int32_t ikv = map_layer_ids.at(il);
-
-    auto * v = layers[ikv].v;
+    auto * v = layer_for_graph(il).v;
 
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
@@ -1311,9 +1388,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
-    const int32_t ikv = map_layer_ids.at(il);
-
-    ggml_tensor * k = layers[ikv].k;
+    ggml_tensor * k = layer_for_graph(il).k;
 
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
@@ -1346,9 +1421,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
-    const int32_t ikv = map_layer_ids.at(il);
-
-    auto * v = layers[ikv].v;
+    auto * v = layer_for_graph(il).v;
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];

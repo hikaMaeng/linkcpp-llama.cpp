@@ -287,6 +287,13 @@ private:
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
+    // Linkcpp stages still need tensor metadata for non-owned layers while the
+    // full architecture graph is being constructed. These tensors have a
+    // zero-byte backing buffer and never participate in cache state or copies.
+    std::unordered_map<int32_t, kv_layer> filtered_layers;
+
+    const kv_layer & layer_for_graph(int32_t il) const;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
