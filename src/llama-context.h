@@ -138,7 +138,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                            size_t   linkcpp_token_offset = 0);
 
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
@@ -377,6 +378,8 @@ private:
     llm_graph_result_ptr gf_res_reserve;
     std::vector<std::vector<uint8_t>> linkcpp_input_payloads;
     std::vector<llama_linkcpp_tensor_desc> linkcpp_input_payload_descs;
+    std::vector<std::vector<uint8_t>> linkcpp_output_payloads;
+    std::vector<llama_linkcpp_tensor_desc> linkcpp_output_payload_descs;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
