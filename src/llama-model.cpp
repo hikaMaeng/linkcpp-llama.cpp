@@ -1290,7 +1290,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        float split_position = float(il - i_gpu_start)/act_gpu_layers;
+        const int32_t stage_begin = params.linkcpp_layer_begin;
+        const int32_t stage_end = params.linkcpp_layer_end;
+        if (n_gpu_layers < 0 && stage_begin >= 0 && stage_end > stage_begin) {
+            const int stage_slots = stage_end - stage_begin + (stage_end == n_layer_all ? 1 : 0);
+            if (il >= stage_begin && il < stage_end) {
+                split_position = float(il - stage_begin)/stage_slots;
+            } else if (il == n_layer_all && stage_end == n_layer_all) {
+                split_position = float(stage_end - stage_begin)/stage_slots;
+            }
+        }
+        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), split_position) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
