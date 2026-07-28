@@ -1293,7 +1293,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         float split_position = float(il - i_gpu_start)/act_gpu_layers;
         const int32_t stage_begin = params.linkcpp_layer_begin;
         const int32_t stage_end = params.linkcpp_layer_end;
-        if (n_gpu_layers < 0 && stage_begin >= 0 && stage_end > stage_begin) {
+        if (params.n_gpu_layers < 0 && stage_begin >= 0 && stage_end > stage_begin) {
             const int stage_slots = stage_end - stage_begin + (stage_end == n_layer_all ? 1 : 0);
             if (il >= stage_begin && il < stage_end) {
                 split_position = float(il - stage_begin)/stage_slots;
